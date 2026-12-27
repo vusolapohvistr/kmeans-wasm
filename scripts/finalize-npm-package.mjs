@@ -17,14 +17,23 @@ const VALUE_EXPORTS = [
   "apply_palette",
   "apply_palette_dithered",
   "apply_palette_indices",
+  "apply_palette_oklab",
+  "assign_f32",
+  "assign_f64",
   "emeans",
+  "emeans_cosine_f32",
   "emeans_f32",
   "emeans_f64",
+  "emeans_oklab",
   "emeans_rgb",
   "emeans_rgba",
+  "inertia_f32",
+  "inertia_f64",
   "kmeans",
+  "kmeans_cosine_f32",
   "kmeans_f32",
   "kmeans_f64",
+  "kmeans_oklab",
   "kmeans_rgb",
   "kmeans_rgba",
 ];
@@ -39,11 +48,118 @@ const TYPE_EXPORTS = [
 const exportList = VALUE_EXPORTS.join(",\n  ");
 const typeList = TYPE_EXPORTS.join(",\n  ");
 
+const HELPER_DTS = `
+export type TensorData = ByteBuffer | Float32Array | Float64Array;
+export type TensorDtype = "u8" | "f32" | "f64";
+
+export interface ITensorClusterOptions {
+  solver?: "kmeans" | "emeans";
+  algorithm?: "kmeans" | "emeans";
+  metric?: "euclidean" | "cosine";
+  colorSpace?: "srgb" | "oklab";
+  maxIter?: number;
+  convergenceThreshold?: number | null;
+  epochs?: number | null;
+  batchSize?: number | null;
+  seed?: number | null;
+}
+
+export interface ITensorMapOptions {
+  colorSpace?: "srgb" | "oklab";
+  dither?: boolean;
+}
+
+export interface ITensorClusterResult {
+  k: number;
+  it: number | null;
+  centroids: Tensor;
+  idxs: Uint32Array | null;
+  assign(x: Tensor): Uint32Array;
+  inertia(x?: Tensor): number;
+  map(x: Tensor, options?: ITensorMapOptions): Tensor;
+}
+
+export interface Tensor {
+  readonly data: TensorData;
+  readonly shape: readonly number[];
+  readonly dtype: TensorDtype;
+  readonly dims: number;
+  readonly rows: number;
+  reshape(newShape: number[]): Tensor;
+  sliceChannels(count: number): Tensor;
+  normalize(): Tensor;
+  assign(centroids: Tensor | TensorData): Uint32Array;
+  inertia(centroids: Tensor | TensorData, idxs?: Uint32Array): number;
+  map(palette: Tensor | ByteBuffer, options?: ITensorMapOptions): Tensor;
+  toImageData(): ImageData;
+  cluster(k: number, options?: ITensorClusterOptions): ITensorClusterResult;
+}
+
+export interface IPaletteEntry {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+  hex: string;
+  count: number;
+  share: number;
+}
+
+export interface IExtractPaletteOptions {
+  components?: 3 | 4;
+  colorSpace?: "srgb" | "oklab";
+  algorithm?: "kmeans" | "emeans";
+  solver?: "kmeans" | "emeans";
+  maxIter?: number;
+  convergenceThreshold?: number | null;
+  epochs?: number | null;
+  batchSize?: number | null;
+  seed?: number | null;
+}
+
+export interface IQuantizeImageOptions extends IExtractPaletteOptions {
+  dither?: boolean;
+}
+
+/**
+ * Wraps an ImageData, TypedArray (+ shape), or existing Tensor into a composable row-major Tensor view.
+ */
+export function tensor(
+  input: Tensor | ImageData | { data: ByteBuffer; width: number; height: number; colorSpace?: string } | TensorData,
+  shape?: number[],
+): Tensor;
+
+/**
+ * Extracts a dominance-sorted palette with RGB/RGBA channels, hex strings, pixel counts, and shares.
+ */
+export function extractPalette(
+  input: ImageData | { data: ByteBuffer; width: number; height: number; colorSpace?: string } | ByteBuffer,
+  k: number,
+  options?: IExtractPaletteOptions,
+): IPaletteEntry[];
+
+/**
+ * Quantizes an ImageData (or ImageData-like object) directly to a new ImageData using sRGB or OKLab clustering.
+ */
+export function quantizeImageData(
+  input: ImageData | { data: ByteBuffer; width: number; height: number; colorSpace?: string },
+  k: number,
+  options?: IQuantizeImageOptions,
+): ImageData;
+`;
+
+const HELPER_BINDINGS = `export const tensor = makeTensorFactory(wasm);
+export const extractPalette = makeExtractPalette(wasm, tensor);
+export const quantizeImageData = makeQuantizeImageData(wasm, tensor);`;
+
 const nodeEntry = `/* @ts-self-types="./index.d.ts" */
 import { readFileSync } from "node:fs";
-import { initSync } from "./kmeans_wasm.js";
+import * as wasm from "./kmeans_wasm.js";
+import { makeExtractPalette, makeQuantizeImageData, makeTensorFactory } from "./helpers.mjs";
 
-initSync({ module: readFileSync(new URL("./kmeans_wasm_bg.wasm", import.meta.url)) });
+wasm.initSync({ module: readFileSync(new URL("./kmeans_wasm_bg.wasm", import.meta.url)) });
+
+${HELPER_BINDINGS}
 
 export {
   ${exportList},
@@ -51,9 +167,12 @@ export {
 `;
 
 const browserEntry = `/* @ts-self-types="./index.d.ts" */
-import init from "./kmeans_wasm.js";
+import init, * as wasm from "./kmeans_wasm.js";
+import { makeExtractPalette, makeQuantizeImageData, makeTensorFactory } from "./helpers.mjs";
 
 await init({ module_or_path: new URL("./kmeans_wasm_bg.wasm", import.meta.url) });
+
+${HELPER_BINDINGS}
 
 export {
   ${exportList},
@@ -64,7 +183,9 @@ const wasmBytes = await readFile(resolve(outputDirectory, "kmeans_wasm_bg.wasm")
 const wasmBase64 = wasmBytes.toString("base64");
 
 const inlineEntry = `/* @ts-self-types="./inline.d.ts" */
-import initWasm from "./kmeans_wasm.js";
+import initWasm, { initSync as initWasmSync } from "./kmeans_wasm.js";
+import * as wasm from "./kmeans_wasm.js";
+import { makeExtractPalette, makeQuantizeImageData, makeTensorFactory } from "./helpers.mjs";
 
 const WASM_BASE64 = "${wasmBase64}";
 
@@ -85,8 +206,20 @@ function decodeBase64(base64) {
 
 let ready;
 export default function init() {
-  return (ready ??= initWasm({ module_or_path: decodeBase64(WASM_BASE64) }));
+  if (!ready) {
+    ready = initWasm({ module_or_path: decodeBase64(WASM_BASE64) }).catch((err) => {
+      ready = undefined;
+      throw err;
+    });
+  }
+  return ready;
 }
+
+export function initSync() {
+  return initWasmSync({ module: decodeBase64(WASM_BASE64) });
+}
+
+${HELPER_BINDINGS}
 
 export {
   ${exportList},
@@ -100,7 +233,7 @@ const indexDts = `export type {
 export {
   ${exportList},
 } from "./kmeans_wasm.js";
-`;
+${HELPER_DTS}`;
 
 const inlineDts = `export type {
   InitOutput,
@@ -110,9 +243,54 @@ const inlineDts = `export type {
 export {
   ${exportList},
 } from "./kmeans_wasm.js";
-
+${HELPER_DTS}
 import type { InitOutput } from "./kmeans_wasm.js";
 export default function init(): Promise<InitOutput>;
+export function initSync(): InitOutput;
+`;
+
+const gpuNodeEntry = `/* @ts-self-types="./gpu.d.ts" */
+import {
+  createGpuDatasetImpl,
+  getGpuDevice,
+  isWebGpuSupported,
+  kmeansF32GpuImpl,
+  releaseGpuDevice,
+} from "./gpu-core.mjs";
+
+const loadCpuFallback = () => import("./node.mjs");
+
+export { getGpuDevice, isWebGpuSupported, releaseGpuDevice };
+
+export function kmeans_f32_gpu(data, dimensions, k, options) {
+  return kmeansF32GpuImpl(data, dimensions, k, options, loadCpuFallback);
+}
+
+export function createGpuDataset(data, dimensions, options) {
+  return createGpuDatasetImpl(data, dimensions, options, loadCpuFallback);
+}
+`;
+
+const gpuBrowserEntry = `/* @ts-self-types="./gpu.d.ts" */
+import {
+  createGpuDatasetImpl,
+  getGpuDevice,
+  isWebGpuSupported,
+  kmeansF32GpuImpl,
+  releaseGpuDevice,
+} from "./gpu-core.mjs";
+
+const loadCpuFallback = () => import("./browser.mjs");
+
+export { getGpuDevice, isWebGpuSupported, releaseGpuDevice };
+
+export function kmeans_f32_gpu(data, dimensions, k, options) {
+  return kmeansF32GpuImpl(data, dimensions, k, options, loadCpuFallback);
+}
+
+export function createGpuDataset(data, dimensions, options) {
+  return createGpuDatasetImpl(data, dimensions, options, loadCpuFallback);
+}
 `;
 
 await Promise.all([
@@ -121,6 +299,11 @@ await Promise.all([
   writeFile(resolve(outputDirectory, "inline.mjs"), inlineEntry),
   writeFile(resolve(outputDirectory, "index.d.ts"), indexDts),
   writeFile(resolve(outputDirectory, "inline.d.ts"), inlineDts),
+  writeFile(resolve(outputDirectory, "gpu-node.mjs"), gpuNodeEntry),
+  writeFile(resolve(outputDirectory, "gpu-browser.mjs"), gpuBrowserEntry),
+  copyFile(resolve("js/helpers.mjs"), resolve(outputDirectory, "helpers.mjs")),
+  copyFile(resolve("js/gpu-core.mjs"), resolve(outputDirectory, "gpu-core.mjs")),
+  copyFile(resolve("js/gpu.d.ts"), resolve(outputDirectory, "gpu.d.ts")),
 ]);
 
 const collaborators = Array.isArray(manifest.collaborators)
@@ -156,14 +339,20 @@ manifest.keywords = [
   "e-means",
   "clustering",
   "color-quantization",
+  "oklab",
+  "cosine",
   "quantize",
   "palette",
   "dominant-colors",
   "image-processing",
   "canvas",
+  "tensor",
   "webassembly",
   "wasm",
   "simd",
+  "webgpu",
+  "gpu",
+  "embeddings",
   "machine-learning",
   "typescript",
 ];
@@ -173,8 +362,13 @@ manifest.files = [
     "node.mjs",
     "browser.mjs",
     "inline.mjs",
+    "helpers.mjs",
     "index.d.ts",
     "inline.d.ts",
+    "gpu-core.mjs",
+    "gpu-node.mjs",
+    "gpu-browser.mjs",
+    "gpu.d.ts",
     ...licenseFiles,
     ...(hasSnippets ? ["snippets"] : []),
   ]),
@@ -206,6 +400,15 @@ manifest.exports = {
     import: "./inline.mjs",
     default: "./inline.mjs",
   },
+  "./gpu": {
+    node: {
+      types: "./gpu.d.ts",
+      default: "./gpu-node.mjs",
+    },
+    types: "./gpu.d.ts",
+    import: "./gpu-browser.mjs",
+    default: "./gpu-browser.mjs",
+  },
 };
 manifest.publishConfig = {
   ...manifest.publishConfig,
@@ -213,8 +416,4 @@ manifest.publishConfig = {
 };
 
 await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-
-// Keep the published README in sync with the repository README. In particular,
-// the RGB benchmark table is part of the npm documentation and must be visible
-// from the package page.
 await copyFile(readmePath, resolve(outputDirectory, "README.md"));

@@ -2,7 +2,8 @@ use std::hint::black_box;
 use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
-use rand::{RngExt, rng};
+use rand::rngs::SmallRng;
+use rand::{RngExt, SeedableRng};
 
 use kmeans_wasm::*;
 
@@ -16,7 +17,7 @@ fn random_pixels(count: usize, rng: &mut impl rand::Rng) -> Vec<u8> {
 }
 
 fn criterion_benchmark(c: &mut Criterion) {
-    let mut rng = rng();
+    let mut rng = SmallRng::seed_from_u64(0);
     let mut group = c.benchmark_group("kmeans_rgb");
 
     // Keep setup out of the measured function. The previous benchmark generated a

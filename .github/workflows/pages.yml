@@ -7,6 +7,8 @@ on:
     paths:
       - "docs/**"
       - "src/**"
+      - "js/**"
+      - ".cargo/config.toml"
       - "Cargo.toml"
       - "Cargo.lock"
       - "package.json"

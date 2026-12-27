@@ -1,4 +1,4 @@
-//! Small shared utilities: the local PRNG stream and the shuffle helper.
+//! Small deterministic randomness for the shuffle and revival draws.
 
 use crate::kmeans_triangle::Random;
 
@@ -38,6 +38,7 @@ impl Scramble {
     }
 }
 
+#[inline(never)]
 pub(super) fn shuffle<T>(items: &mut [T], random: &mut Scramble) {
     for index in (1..items.len()).rev() {
         let other = ((u64::from(random.next_u32()) * (index as u64 + 1)) >> 32) as usize;

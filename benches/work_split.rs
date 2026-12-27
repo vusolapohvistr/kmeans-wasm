@@ -56,7 +56,7 @@ fn main() {
     let pixels = 307_200;
 
     println!(
-        "{:>9} {:>7} {:>8} {:>7} {:>11} {:>10} {:>10} {:>9} {:>9} {:>8}",
+        "{:>9} {:>7} {:>8} {:>7} {:>11} {:>10} {:>10} {:>10} {:>9} {:>9} {:>9}",
         "distinct",
         "share",
         "rounds",
@@ -66,6 +66,7 @@ fn main() {
         "bound_ops",
         "sum_ops",
         "full_scan",
+        "full_pct",
         "gpu_share"
     );
 
@@ -109,10 +110,10 @@ fn main() {
         let gpu_share = distance_work / (distance_work + bound_work + sum_work);
 
         println!(
-            "{distinct:>9} {:>6.1}% {rounds:>8} {points:>7} {:>11} {:>10.0} {:>10} {:>10} {:>9} {:>8.0}% {:>8.0}%",
+            "{distinct:>9} {:>6.1}% {rounds:>8} {points:>7} {:>11} {:>10.2} {:>10} {:>10} {:>9} {:>8.0}% {:>8.0}%",
             100.0 * distinct as f64 / pixels as f64,
             counts.distance_evaluations,
-            counts.distance_evaluations as f64 / rounds as f64,
+            counts.distance_evaluations as f64 / (rounds as f64 * points as f64),
             counts.bound_checks + counts.bound_updates,
             counts.sum_updates,
             counts.full_scans,

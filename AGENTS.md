@@ -6,7 +6,11 @@ changing anything; it records the things that are expensive to rediscover.
 ## What the project is
 
 A Hamerly k-means and e-means implementation in Rust compiled to WebAssembly,
-published to npm as `kmeans-wasm`. Thirteen public clustering and mapping entry points:
+published to npm as `kmeans-wasm`, plus an opt-in `"kmeans-wasm/gpu"` WebGPU
+backend (`js/gpu-core.mjs`, `js/gpu.d.ts`) and JS helper wrappers (`js/helpers.mjs`).
+Twenty-two WASM clustering, quantization, assignment, and metric entry points
+(`kmeans*`, `emeans*`, `apply_palette*`, `assign_*`, `inertia_*`, `*_oklab`,
+`*_cosine_f32`), plus `extractPalette` and `quantizeImageData` helpers:
 
 | Export | Input | Returns | Notes |
 | --- | --- | --- | --- |
@@ -20,6 +24,11 @@ published to npm as `kmeans-wasm`. Thirteen public clustering and mapping entry 
 | `emeans_f64` | `Float64Array`, `dimensions` | `{ k, it, dimensions, centroids, idxs }` | flat typed vector path |
 | `emeans_f32` | `Float32Array`, `dimensions` | `{ k, it, dimensions, centroids, idxs }` | flat f32 vector path |
 | `emeans` | `Array<Array<number>>` | `{ k, it, centroids, idxs, test }` | arbitrary dimensions |
+| `kmeans_oklab` / `emeans_oklab` | `Uint8Array \| Uint8ClampedArray`, 3/px | `Uint8Array` of sRGB centroids | perceptual OKLab clustering |
+| `apply_palette_oklab` | `Uint8Array \| Uint8ClampedArray`, palette, 3\|4 | `Uint8Array` of RGBA pixels | perceptual OKLab mapping |
+| `assign_f32` / `assign_f64` | flat typed data, centroids, `dimensions` | `Uint32Array` | SIMD batch assignment |
+| `inertia_f32` / `inertia_f64` | flat typed data, centroids, idxs, `dimensions` | `number` | exact `f64` WCSS / inertia |
+| `kmeans_cosine_f32` / `emeans_cosine_f32` | `Float32Array`, `dimensions` | `{ k, it, dimensions, centroids, idxs }` | L2-normalized spherical clustering |
 | `apply_palette` | `Uint8Array \| Uint8ClampedArray`, a palette | `Uint8Array` of RGBA pixels | maps a palette onto an image |
 | `apply_palette_indices` | `Uint8Array \| Uint8ClampedArray`, a palette | `Uint32Array` of palette indices | palette index per pixel |
 | `apply_palette_dithered` | `Uint8Array \| Uint8ClampedArray`, `width`, `height`, palette | `Uint8Array` of RGBA pixels | Floyd–Steinberg dithered |
@@ -33,9 +42,15 @@ Node scripts.
 
 ```
 src/lib.rs                 public API, argument validation, input conversion
-src/kmeans_triangle.rs     the clustering core: hamerly_kmeans and helpers
-src/emeans.rs              e-means core: mini-batch EMA, scaling laws, revival
-src/packed_histogram.rs    collapse to distinct colours, and the palette map
+src/tensor.rs              composable row-major tensor primitives (assign, inertia, L2 norm, OKLab)
+src/oklab.rs               Björn Ottosson sRGB <-> OKLab conversion
+src/work.rs                optional counters module (`--features counters`)
+src/kmeans_triangle.rs     Hamerly clustering core (submodules: core.rs, initialize.rs, ...)
+src/emeans.rs              e-means core (BatchBackend trait, submodules: assignment.rs, update.rs, util.rs)
+src/packed_histogram.rs    collapse to distinct colours, and const-generic palette map
+js/gpu-core.mjs            opt-in WebGPU WGSL backend + createGpuDataset
+js/gpu.d.ts                TypeScript definitions for `"kmeans-wasm/gpu"`
+js/helpers.mjs             composable tensor(), extractPalette(), and quantizeImageData() wrappers
 benches/kmeans_rgb.rs      native Criterion bench, packed 3-component
 benches/kmeans_rgba.rs     native Criterion bench, packed 4-component
 benches/dedup_probe.rs     where the reduction to distinct colours starts paying
@@ -52,11 +67,11 @@ scripts/run-web-tests.mjs  finds or fetches a browser and driver for test:web
 scripts/probe-gpu-mapping.mjs  checks a WGSL mapping kernel against apply_palette
 scripts/probe-wgsl-precision.mjs  asks whether WGSL can match the f64 core
 tests/web.rs               wasm-only tests (browser)
-tests/quantize.rs          native tests for the packed paths
-tests/histogram.rs         native tests for the reduction
-tests/palette.rs           native tests for the mapping
-tests/collapse_agreement.rs  collapse against a naive count, values and weights
-tests/degenerate.rs         k above the distinct count, and single-colour input
+tests/quantize.rs          native tests for the packed k-means paths
+tests/histogram.rs         differential collapse checks, boundaries, bit-exact reduction
+tests/palette.rs           native tests for palette mapping and dithering
+tests/oklab.rs             OKLab roundtrips and brute-force differential mapping
+tests/spaces.rs            D/k/N boundary matrix, scale/sign, equivariance, cosine, dither edges
 tests/emeans.rs            native tests for the e-means core and packed paths
 ```
 
@@ -67,12 +82,13 @@ generated and git-ignored.
 
 ```sh
 npm ci
-npm run check          # lint + native tests + package validation
+npm run check          # lint + native tests + wasm32 check + package:check + pages:build + test:page
 npm run lint           # cargo fmt --check + clippy -D warnings (all targets, host)
 npm test               # cargo test --locked
 npm run test:web       # the wasm suite, in a real browser
+npm run test:gpu       # the WebGPU WGSL suite, in headless Chromium
 npm run build          # wasm-pack -> pkg/ + finalize-npm-package.mjs
-npm run pages:build    # wasm-pack --target web -> docs/wasm/
+npm run pages:build    # wasm-pack --target web -> docs/wasm/ + copies gpu-core.mjs
 npm run bench:rgb      # rebuilds the node target, then runs js_bench/src/rgb.ts
 npm run bench:kmeans   # same for the general API harness
 npm run bench:emeans   # e-means against Lloyd on the four photographs
@@ -879,3 +895,15 @@ which is exactly the wrong assumption, and the test passed against broken code.
 The stub is now deliberately faithful, and the assertions check the painted
 output rather than just the status text, because a zero-duration timing and a
 black canvas are the actual symptoms.
+
+## v3.10.0 optimization notes
+
+What shipped (all measured interleaved vs `v3.9.0` on Node):
+
+- **Dedicated `f32x4` exact core (`src/kmeans_triangle/f32_core.rs`)**: keeps cluster sums/counts in `f64` for zero drift while computing distances and conservative drift-offset Elkan/Hamerly bounds in `f32x4`. Speeds up `kmeans_f32` (`1.78×`) and `kmeans_cosine_f32` (`1.86×`) at `10k × 128d, k=32`.
+- **Drift-offset Elkan (`src/kmeans_triangle/elkan.rs`)**: gated to `k >= 16 && D >= 16 && N * k <= 4_000_000`, storing conservative `f32` lower bounds with `f32x4` scans and indexed `distances_4x_f64`/`2x`. Speeds up `kmeans_f64` (`1.18×–1.22×` at `D=50–128, k=32–50`); `k=10` was slower (`0.94×`) so the gate is `k >= 16`.
+- **Yinyang was prototyped and rejected at `D=3|4`**: it regressed `kmeans_rgb`, `kmeans_rgba`, and `kmeans_oklab` by `2.3×–4.8×` against Hamerly's already-tiny `14%` scan fraction.
+- **16-byte `centroid_info` and indexed loops**: keeping `(move_c, half_min_c)` at 16 bytes (instead of a 24-byte 3-tuple) and indexed `while part < even` loops in `distances_4x_f64` / `distances_2x_f64` avoided a 5–8% regression in `kmeans_rgb` / `kmeans_rgba`.
+- **Super-panel e-means & tensor primitives (`src/emeans/`, `src/tensor.rs`)**: `2×4` dot kernels for `3D`/`4D` (zero XMM spills), `4×8` super-panel dot/L2 kernels for `D >= 5` (with `centroids_dot_safe` layout flip resetting trailing lanes to `INFINITY`), `4×4` `f64` super-panels, `f64x2`-vectorized `add_weighted` / `inertia` / `l2_normalize_rows`, direct `collapse_u8_f32` skipping the `u8 -> f64 -> f32` round-trip, and skipping `touched.push` when `k <= 256`. Speeds up `emeans_f32` (`1.16×–1.21×`), `emeans_cosine_f32` (`1.28×`), and `assign_f32` (`1.30×`).
+- **OKLab & palette mapping (`src/oklab.rs`, `src/packed_histogram.rs`)**: precomputed `const` sRGB LUTs, 2-step Halley `cbrt` (`f64` scalar + `f32x4` batch), 24-bit RGB table keys even for RGBA OKLab mapping, 1 MB packed `u32` `RgbPacked` table for `C==3 && k<=255`, 4-wide miss queue in `scan_fallback`, and register-carried `dither_fixed` (no `next_err` buffer/fill/swap, 16 KB `u32` cache, `round_ties_even`). Speeds up `apply_palette_oklab` (`6.05×` uncollapsed), `emeans_oklab` (`1.58×`), `apply_palette` (`1.34×` uncollapsed, `1.08×` compressed), and `apply_palette_dithered` (`1.20×`).
+- **Bug fixes & edge-case coverage**: fixed `kmeans_oklab` threshold in `docs/app.js` / `scripts/test-package.mjs`, empty `extractPalette`/`quantizeImageData`, cosine `model.inertia()` normalization, `oklab + components: 4` guard, non-finite checks on `inertia_f32`/`f64`, and final GPU `assign` + `inertia` + CPU-recomputed `counts` pass on `maxIter` exit. All 45 native tests (including all 5 Hamerly FNV-1a golden hashes and `196,608`/`196,609` `pub fn collapse` boundary) pass.

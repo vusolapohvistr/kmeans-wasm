@@ -107,7 +107,10 @@ footer a:hover {
 
 .file-picker,
 .control select,
-#download-btn {
+.control input[type="number"],
+#download-btn,
+#copy-css-btn,
+#gpu-bench-btn {
   padding: 7px 12px;
   border: 1px solid var(--line);
   border-radius: 8px;
@@ -117,12 +120,40 @@ footer a:hover {
   cursor: pointer;
 }
 
+.control input[type="number"] {
+  width: 112px;
+  cursor: text;
+  font-family: "SFMono-Regular", Consolas, monospace;
+}
+
+.file-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
 .file-picker input {
-  display: none;
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.file-picker:focus-within,
+.swatch:focus-visible,
+#download-btn:focus-visible,
+#copy-css-btn:focus-visible,
+#gpu-bench-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .file-picker:hover,
-#download-btn:hover {
+#download-btn:hover,
+#copy-css-btn:hover,
+#gpu-bench-btn:hover {
   border-color: var(--accent);
 }
 
@@ -140,10 +171,60 @@ footer a:hover {
 
 .palette-bar {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 10px 14px;
+  flex-direction: column;
+  gap: 10px;
   margin-top: 16px;
+}
+
+.palette-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.palette-distribution {
+  display: flex;
+  width: 100%;
+  height: 10px;
+  overflow: hidden;
+  border-radius: 999px;
+  border: 1px solid rgb(255 255 255 / 12%);
+}
+
+.dist-seg {
+  min-width: 2px;
+  height: 100%;
+}
+
+.gpu-section {
+  margin-top: 20px;
+  padding: 18px 25px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: rgb(21 27 40 / 70%);
+}
+
+.gpu-section summary {
+  font-size: 0.95rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.gpu-body {
+  margin-top: 14px;
+}
+
+.gpu-output {
+  margin: 12px 0 0;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #080b11;
+  color: var(--accent);
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 0.78rem;
+  white-space: pre-wrap;
 }
 
 .palette-label {

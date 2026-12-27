@@ -2,7 +2,7 @@
 
 This directory contains a small GitHub Pages comparison for `kmeans-wasm`.
 
-The page loads the public-domain Blue Marble image by default (and lets visitors upload or drop their own image, pick a palette size, toggle Floyd–Steinberg dithering, copy palette hex swatches, and download PNGs) and renders four results: the packed `kmeans_rgb` WebAssembly method, the four-component `kmeans_rgba` WebAssembly method, the fixed-pass `emeans_rgb` WebAssembly method, and the MIT-licensed `skmeans` browser bundle.
+The page loads the public-domain Blue Marble image by default (and lets visitors upload or drop their own image, switch between sRGB and perceptual OKLab clustering, adjust palette size, toggle Floyd–Steinberg dithering, copy palette hex swatches, and download PNGs) and renders four results: the packed `kmeans_rgb` / `kmeans_oklab` WebAssembly method, the four-component `kmeans_rgba` WebAssembly method, the fixed-pass `emeans_rgb` / `emeans_oklab` WebAssembly method, and the MIT-licensed `skmeans` browser bundle.
 
 `kmeans_rgba` clusters `ImageData.data` (`Uint8ClampedArray`) directly, so the page passes the canvas pixels straight from `getImageData` to WebAssembly without repacking them.
 

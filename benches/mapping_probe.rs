@@ -139,21 +139,19 @@ fn main() {
             .copied()
             .collect();
 
-        let mut search_times = Vec::new();
+        let mut search_times = Vec::with_capacity(repeats);
+        let mut table_times = Vec::with_capacity(repeats);
+        let mut table_output = Vec::new();
         for _ in 0..repeats {
             let started = Instant::now();
             let _ = search_per_pixel(&input, &palette);
             search_times.push(started.elapsed().as_secs_f64() * 1000.0);
-        }
-        let search_ms = median(search_times);
 
-        let mut table_times = Vec::new();
-        let mut table_output = Vec::new();
-        for _ in 0..repeats {
             let started = Instant::now();
             table_output = apply_palette(&input, &palette, COMPONENTS).unwrap();
             table_times.push(started.elapsed().as_secs_f64() * 1000.0);
         }
+        let search_ms = median(search_times);
         let table_ms = median(table_times);
 
         // The whole point of the table is that it is the same answer, so check it

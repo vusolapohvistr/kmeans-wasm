@@ -1,6 +1,8 @@
 //! Hamerly k-means: public API, result shape, core loop, initialization, updates, and shared utilities.
 
 mod core;
+mod elkan;
+mod f32_core;
 mod initialize;
 mod update;
 mod util;
@@ -9,6 +11,7 @@ pub use core::{
     HamerlyKmeansResult, hamerly_kmeans, hamerly_kmeans_dispatched,
     hamerly_kmeans_dispatched_weighted, hamerly_kmeans_weighted,
 };
+pub use f32_core::{KmeansF32Result, kmeans_f32_dispatched};
 pub use update::Optional;
 #[cfg(test)]
 pub(crate) use util::get_distance_squared;

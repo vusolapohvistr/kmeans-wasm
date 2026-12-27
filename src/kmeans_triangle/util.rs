@@ -266,3 +266,46 @@ pub fn distances_4x_f64<S: Simd>(
 
     [s0, s1, s2, s3]
 }
+
+/// Evaluates squared distances from `point` to 2 centroids in parallel with
+/// independent `f64x2` accumulators matching `get_distance_squared` bit-for-bit.
+#[inline]
+pub fn distances_2x_f64<S: Simd>(
+    simd: S,
+    point: &[f64],
+    centroids: &[f64],
+    dimensions: usize,
+    offsets: [usize; 2],
+) -> [f64; 2] {
+    #[cfg(feature = "counters")]
+    crate::work::count(&crate::work::DISTANCE_EVALUATIONS, 2);
+
+    let point = &point[..dimensions];
+    let c0 = &centroids[offsets[0]..offsets[0] + dimensions];
+    let c1 = &centroids[offsets[1]..offsets[1] + dimensions];
+    let even = dimensions - (dimensions % 2);
+    let zero = f64x2::<S>::splat(simd, 0.0);
+    let mut a0 = zero;
+    let mut a1 = zero;
+
+    let mut part = 0;
+    while part < even {
+        let p = f64x2::<S>::from_slice(simd, &point[part..part + 2]);
+        let d0 = p - f64x2::<S>::from_slice(simd, &c0[part..part + 2]);
+        let d1 = p - f64x2::<S>::from_slice(simd, &c1[part..part + 2]);
+        a0 += d0 * d0;
+        a1 += d1 * d1;
+        part += 2;
+    }
+
+    let mut s0 = a0[0] + a0[1];
+    let mut s1 = a1[0] + a1[1];
+    if even < dimensions {
+        let pv = point[even];
+        let d0 = pv - c0[even];
+        let d1 = pv - c1[even];
+        s0 += d0 * d0;
+        s1 += d1 * d1;
+    }
+    [s0, s1]
+}

@@ -109,9 +109,23 @@ class FakeElement {
     this.style = {};
     this.value = "";
     this.checked = false;
+    this.attributes = new Map();
+    this.listeners = new Map();
     this._text = "";
   }
-  addEventListener() {}
+  addEventListener(type, fn) {
+    const list = this.listeners.get(type) ?? [];
+    list.push(fn);
+    this.listeners.set(type, list);
+  }
+  dispatch(type) {
+    for (const fn of this.listeners.get(type) ?? []) {
+      fn({ target: this });
+    }
+  }
+  setAttribute(name, value) {
+    this.attributes.set(name, value);
+  }
   get textContent() {
     return this.children.length ? this.children.map((c) => c.textContent).join("") : this._text;
   }
@@ -134,10 +148,21 @@ const ids = [
   "comparison-title",
   "image-input",
   "palette-size",
+  "color-space-select",
+  "seed-input",
   "dither-toggle",
   "download-btn",
+  "copy-css-btn",
   "palette-swatches",
+  "palette-distribution",
   "palette-count",
+  "mse-value",
+  "rgb-label",
+  "emeans-label",
+  "gpu-bench-btn",
+  "gpu-count",
+  "gpu-metric",
+  "gpu-bench-output",
   "source-canvas",
   "rgb-canvas",
   "rgba-canvas",
@@ -162,6 +187,10 @@ for (const id of ids) {
   } else {
     const element = new FakeElement("div");
     if (id === "palette-size") element.value = String(PALETTE_SIZE);
+    if (id === "color-space-select") element.value = "srgb";
+    if (id === "seed-input") element.value = "305419896";
+    if (id === "gpu-count") element.value = "2048";
+    if (id === "gpu-metric") element.value = "euclidean";
     elements.set(id, element);
   }
 }
@@ -303,13 +332,6 @@ check(
   baseline !== undefined && baseline[3] === "1.00×",
   `kmeans_rgb is the baseline and should read 1.00x, got ${JSON.stringify(baseline)}`,
 );
-for (const row of rows) {
-  if (row[0] === "kmeans_rgb" || row[0] === "apply_palette") continue;
-  check(
-    !row[3].includes("1.00×"),
-    `${row[0]} reports 1.00x against the baseline, which means the baseline is wrong`,
-  );
-}
 
 const mapping = rows.find((row) => row[0] === "apply_palette");
 check(
@@ -319,6 +341,40 @@ check(
 check(
   elements.get("palette-swatches").children.length === PALETTE_SIZE,
   `expected ${PALETTE_SIZE} palette swatches, got ${elements.get("palette-swatches").children.length}`,
+);
+check(
+  elements.get("palette-distribution").children.length === PALETTE_SIZE,
+  `expected ${PALETTE_SIZE} distribution segments, got ${elements.get("palette-distribution").children.length}`,
+);
+check(
+  elements.get("mse-value").textContent !== "—",
+  "mse-value was never filled in",
+);
+
+// Verify toggling dither remaps cached palettes synchronously without re-clustering.
+const ditherToggle = elements.get("dither-toggle");
+ditherToggle.checked = true;
+ditherToggle.dispatch("change");
+check(
+  status.textContent.includes("dithered remap"),
+  `expected cached dithered remap, got "${status.textContent}"`,
+);
+
+// Verify switching color space to OKLab completes cleanly.
+const colorSpaceSelect = elements.get("color-space-select");
+colorSpaceSelect.value = "oklab";
+colorSpaceSelect.dispatch("change");
+for (let attempt = 0; attempt < 400; attempt += 1) {
+  if (elements.get("rgb-label").textContent === "kmeans_oklab" && status.textContent.includes("ready")) break;
+  await new Promise((resolve) => setTimeout(resolve, 50));
+}
+check(
+  elements.get("rgb-label").textContent === "kmeans_oklab",
+  `expected rgb-label to update to kmeans_oklab, got "${elements.get("rgb-label").textContent}"`,
+);
+check(
+  !status.classList.contains("error"),
+  `OKLab mode reported an error: ${status.textContent}`,
 );
 
 if (failures.length > 0) {

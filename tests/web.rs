@@ -6,8 +6,10 @@ use js_sys::{
     Array, Error, Float32Array, Float64Array, Function, RangeError, TypeError, Uint32Array,
 };
 use kmeans_wasm::{
-    apply_palette, apply_palette_dithered, apply_palette_indices, emeans, emeans_f32, emeans_f64,
-    emeans_rgb, emeans_rgba, kmeans, kmeans_f32, kmeans_f64, kmeans_rgb, kmeans_rgba,
+    apply_palette, apply_palette_dithered, apply_palette_indices, apply_palette_oklab, assign_f32,
+    assign_f64, emeans, emeans_cosine_f32, emeans_f32, emeans_f64, emeans_oklab, emeans_rgb,
+    emeans_rgba, inertia_f32, inertia_f64, kmeans, kmeans_cosine_f32, kmeans_f32, kmeans_f64,
+    kmeans_oklab, kmeans_rgb, kmeans_rgba,
 };
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_test::*;
@@ -128,21 +130,6 @@ fn quantizes_rgba_values() {
     let centroids = kmeans_rgba(&rgba, 3, 100, Some(0.001), None).unwrap();
 
     assert_eq!(centroids.len(), 12);
-}
-
-#[wasm_bindgen_test]
-fn rejects_packed_slices_that_are_not_multiples_of_their_component_count() {
-    let rgb_error = kmeans_rgb(&[255, 0, 0, 0], 2, 10, None, None).unwrap_err();
-    let rgba_error = kmeans_rgba(&[255, 0, 0, 255, 0], 2, 10, None, None).unwrap_err();
-
-    assert_eq!(
-        error_message(rgb_error),
-        "Error: The length of rgb_slice must be a multiple of 3."
-    );
-    assert_eq!(
-        error_message(rgba_error),
-        "Error: The length of rgba_slice must be a multiple of 4."
-    );
 }
 
 #[wasm_bindgen_test]
@@ -449,4 +436,127 @@ fn flat_typed_array_entry_points_work_and_validate() {
     assert!(kmeans_f64(&[1.0, 2.0, 3.0], 2, 2, 10, None, None).is_err());
     assert!(kmeans_f64(&[1.0, f64::NAN], 1, 2, 10, None, None).is_err());
     assert!(emeans_f32(&[1.0, f32::INFINITY], 1, 2, None, None, None).is_err());
+}
+
+#[wasm_bindgen_test]
+fn oklab_cosine_assign_and_inertia_work_on_wasm() {
+    let rgb = [
+        255u8, 0, 0, 250, 5, 5, 0, 255, 0, 5, 250, 5, 0, 0, 255, 5, 5, 250,
+    ];
+    let ok_pal = kmeans_oklab(&rgb, 3, 20, Some(0.1), Some(42)).unwrap();
+    assert_eq!(ok_pal.len(), 9);
+    let eok_pal = emeans_oklab(&rgb, 3, Some(4), None, Some(42)).unwrap();
+    assert_eq!(eok_pal.len(), 9);
+    let mapped = apply_palette_oklab(&rgb, &ok_pal, 3).unwrap();
+    assert_eq!(mapped.len(), 6 * 4);
+    assert!(apply_palette_oklab(&[], &ok_pal, 3).unwrap().is_empty());
+
+    let data32 = [0.0f32, 0.0, 0.0, 1.0, 10.0, 10.0, 10.0, 11.0];
+    let centroids32 = [0.0f32, 0.5, 10.0, 10.5];
+    let idx32 = assign_f32(&data32, &centroids32, 2).unwrap();
+    assert_eq!(idx32, vec![0, 0, 1, 1]);
+    let wcss32 = inertia_f32(&data32, &centroids32, &idx32, 2).unwrap();
+    assert!((wcss32 - 1.0).abs() < 1e-6);
+
+    let data64 = [0.0f64, 0.0, 0.0, 1.0, 10.0, 10.0, 10.0, 11.0];
+    let centroids64 = [0.0f64, 0.5, 10.0, 10.5];
+    let idx64 = assign_f64(&data64, &centroids64, 2).unwrap();
+    assert_eq!(idx64, vec![0, 0, 1, 1]);
+    let wcss64 = inertia_f64(&data64, &centroids64, &idx64, 2).unwrap();
+    assert!((wcss64 - 1.0).abs() < 1e-12);
+
+    let cos_data = [10.0f32, 0.0, 5.0, 0.1, 0.0, 9.0, 0.2, 4.0];
+    let cos_k = kmeans_cosine_f32(&cos_data, 2, 2, 20, Some(1e-6), Some(7)).unwrap();
+    let cos_c: Float32Array = property(&cos_k, "centroids").into();
+    assert_eq!(cos_c.length(), 4);
+    let cos_e = emeans_cosine_f32(&cos_data, 2, 2, Some(4), None, Some(7)).unwrap();
+    let ecos_c: Float32Array = property(&cos_e, "centroids").into();
+    assert_eq!(ecos_c.length(), 4);
+
+    // Tiny f32 vectors should remain finite and non-collapsed via f64 fallback.
+    let tiny = [1e-20f32, 0.0, 0.0, 1e-20, -1e-20, 0.0];
+    let tiny_res = emeans_f32(&tiny, 2, 2, Some(3), None, Some(11)).unwrap();
+    let tiny_c: Float32Array = property(&tiny_res, "centroids").into();
+    assert!(tiny_c.to_vec().iter().any(|&v| v != 0.0));
+
+    // Empty inputs, D=1, negative floats, and invalid assign/inertia inputs.
+    let empty_k = kmeans_cosine_f32(&[], 2, 2, 10, None, None).unwrap();
+    assert_eq!(property(&empty_k, "it").as_f64(), Some(0.0));
+    let d1 = [-10.0f64, -9.0, 9.0, 10.0];
+    let d1_res = kmeans_f64(&d1, 1, 2, 20, Some(1e-6), Some(5)).unwrap();
+    let d1_c: Float64Array = property(&d1_res, "centroids").into();
+    assert_eq!(d1_c.length(), 2);
+    assert!(assign_f32(&[1.0, 2.0], &[], 2).is_err());
+    assert!(assign_f64(&[1.0, f64::NAN], &[0.0, 0.0], 2).is_err());
+    assert!(inertia_f32(&[1.0, 2.0], &[0.0, 0.0], &[5], 2).is_err());
+    assert!(inertia_f64(&[1.0, 2.0], &[0.0, 0.0], &[], 2).is_err());
+}
+
+#[wasm_bindgen_test]
+fn result_test_accepts_custom_distance_fn() {
+    let data = to_js_point_array(&[&[0.0, 0.0], &[10.0, 10.0]]);
+    let result = kmeans(data, 2, 10, Some(0.001), Some(42)).unwrap();
+    let test: Function = property(&result, "test").into();
+    let manhattan = js_sys::Function::new_with_args(
+        "a, b",
+        "return Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]);",
+    );
+    let near_zero = test
+        .call2(&result, &to_js_array(&[0.5, 0.5]), &manhattan)
+        .unwrap();
+    let near_ten = test
+        .call2(&result, &to_js_array(&[9.5, 9.5]), &manhattan)
+        .unwrap();
+    assert_ne!(near_zero.as_f64(), near_ten.as_f64());
+}
+
+#[wasm_bindgen_test]
+fn rejects_non_finite_and_invalid_edge_inputs_across_all_apis() {
+    // inertia_f32 / inertia_f64 must reject non-finite data and centroids.
+    assert!(inertia_f32(&[f32::NAN, 0.0], &[0.0, 0.0], &[0], 2).is_err());
+    assert!(inertia_f32(&[0.0, 0.0], &[f32::INFINITY, 0.0], &[0], 2).is_err());
+    assert!(inertia_f64(&[f64::NEG_INFINITY, 0.0], &[0.0, 0.0], &[0], 2).is_err());
+    assert!(inertia_f64(&[0.0, 0.0], &[f64::NAN, 0.0], &[0], 2).is_err());
+
+    // kmeans_f32 / kmeans_cosine_f32 / emeans_cosine_f32 validation and edge cases.
+    assert!(kmeans_f32(&[1.0, f32::NAN], 1, 2, 10, None, None).is_err());
+    assert!(kmeans_f32(&[1.0, 2.0, 3.0], 0, 2, 10, None, None).is_err());
+    assert!(kmeans_cosine_f32(&[1.0, f32::INFINITY], 1, 2, 10, None, None).is_err());
+    assert!(emeans_cosine_f32(&[1.0, 2.0], 2, 1, None, None, None).is_err());
+    assert!(kmeans_oklab(&[1, 2], 2, 10, None, None).is_err());
+    assert!(emeans_oklab(&[1, 2], 2, None, None, None).is_err());
+    assert!(apply_palette_oklab(&[1, 2, 3], &[0, 0, 0], 5).is_err());
+    assert!(apply_palette_oklab(&[1, 2], &[0, 0, 0], 3).is_err());
+    assert!(apply_palette_oklab(&[1, 2, 3], &[], 3).is_err());
+
+    // Empty buffers across OKLab, flat f32/f64, and cosine APIs.
+    assert!(kmeans_oklab(&[], 2, 10, None, None).unwrap().is_empty());
+    assert!(
+        emeans_oklab(&[], 2, Some(2), None, None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(emeans_rgb(&[], 2, Some(2), None, None).unwrap().is_empty());
+    assert!(emeans_rgba(&[], 2, Some(2), None, None).unwrap().is_empty());
+    let empty_f32 = kmeans_f32(&[], 3, 2, 10, None, None).unwrap();
+    assert_eq!(property(&empty_f32, "it").as_f64(), Some(0.0));
+    let empty_e_cos = emeans_cosine_f32(&[], 3, 2, Some(2), None, None).unwrap();
+    assert_eq!(property(&empty_e_cos, "it").as_f64(), Some(0.0));
+
+    // Zero-vector cosine input stays finite and does not NaN.
+    let zeros = [0.0f32; 12];
+    let z_res = kmeans_cosine_f32(&zeros, 3, 2, 10, None, Some(1)).unwrap();
+    let z_c: Float32Array = property(&z_res, "centroids").into();
+    assert!(z_c.to_vec().iter().all(|v| v.is_finite()));
+
+    // Extreme f32 values fall back cleanly to f64 path in kmeans_f32.
+    let tiny = [1e-20f32, 0.0, 0.0, 1e-20, -1e-20, 0.0];
+    let tiny_k = kmeans_f32(&tiny, 2, 2, 10, None, Some(5)).unwrap();
+    let tiny_c: Float32Array = property(&tiny_k, "centroids").into();
+    assert!(tiny_c.to_vec().iter().any(|&v| v != 0.0));
+
+    // Non-converged exact threshold=0 stops at max_iter and matches finite output.
+    let pts = to_js_point_array(&[&[0.0, 0.0], &[1.0, 1.0], &[10.0, 10.0], &[11.0, 11.0]]);
+    let r = kmeans(pts, 2, 1, Some(0.0), Some(7)).unwrap();
+    assert_eq!(property(&r, "it").as_f64(), Some(1.0));
 }

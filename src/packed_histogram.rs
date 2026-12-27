@@ -1,16 +1,17 @@
 //! Collapse a packed colour buffer to its distinct values with weights, and
 //! map pixels onto palettes with `f32x4` SIMD + Voronoi ball hints.
 
-use fearless_simd::{Level, Select, Simd, SimdBase, dispatch, f32x4, u32x4};
+use fearless_simd::{Level, Simd, SimdBase, dispatch, f32x4};
 
-use crate::emeans::assignment::reduce_min_f32x4;
+use crate::emeans::assignment::{
+    nearest_4x_f32_3_dot, nearest_4x_f32_4_dot, nearest_f32_3_dot, nearest_f32_4_dot,
+};
+use crate::oklab::{srgb_u8_to_oklab, srgb_u8_to_oklab_4x_f32};
 
 /// Slots are a power of two, so the probe sequence is `key * PHI >> shift`.
 const PHI: u32 = 2_654_435_761;
-
 /// Fixed table capacity (`2^18` slots; bail-out at 196,608 distinct values).
 const MAX_SLOTS: usize = 1 << 18;
-
 const MAX_LOAD_NUMERATOR: usize = 3;
 const MAX_LOAD_DENOMINATOR: usize = 4;
 
@@ -28,6 +29,22 @@ fn key_of_fixed<const C: usize>(pixel: &[u8]) -> u32 {
     } else {
         (u32::from(pixel[0]) << 16) | (u32::from(pixel[1]) << 8) | u32::from(pixel[2])
     }
+}
+
+#[inline(always)]
+fn unpack_key<const C: usize>(key: u32) -> [f32; C] {
+    let mut out = [0.0f32; C];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = f32::from((key >> ((C - 1 - i) * 8)) as u8);
+    }
+    out
+}
+
+fn palette_to_rgba(palette: &[u8], components: usize) -> Vec<[u8; 4]> {
+    palette
+        .chunks_exact(components)
+        .map(|e| [e[0], e[1], e[2], if components == 4 { e[3] } else { 255 }])
+        .collect()
 }
 
 fn round_up_to_power_of_two(value: usize) -> usize {
@@ -53,21 +70,78 @@ pub(crate) struct Table {
 }
 
 impl Table {
-    pub(crate) fn build(slice: &[u8], components: usize) -> Option<Self> {
+    pub(crate) fn build_with_cap(slice: &[u8], components: usize, cap: usize) -> Option<Self> {
         match components {
-            3 => Self::build_fixed::<3>(slice),
-            4 => Self::build_fixed::<4>(slice),
+            3 => Self::build_fixed::<3>(slice, cap),
+            4 => Self::build_fixed::<4>(slice, cap),
             _ => None,
         }
     }
 
-    fn build_fixed<const C: usize>(slice: &[u8]) -> Option<Self> {
+    pub(crate) fn build_rgb_keys(slice: &[u8], components: usize, cap: usize) -> Option<Self> {
+        let pixel_count = slice.len() / components;
+        if pixel_count == 0 {
+            return None;
+        }
+        let slots = round_up_to_power_of_two(pixel_count.saturating_mul(2).min(MAX_SLOTS));
+        let load_limit = (slots / MAX_LOAD_DENOMINATOR * MAX_LOAD_NUMERATOR)
+            .max(1)
+            .min(cap.max(1));
+        let shift = 32 - slots.trailing_zeros();
+
+        let mut entries = vec![Slot::default(); slots];
+        let mut distinct = 0usize;
+        let mask = slots - 1;
+        let mut prev_key = key_of_fixed::<3>(&slice[..3]) ^ 1;
+        let mut prev_index = 0usize;
+
+        for pixel in slice.chunks_exact(components) {
+            let key = key_of_fixed::<3>(pixel);
+            if key == prev_key {
+                entries[prev_index].value += 1;
+                continue;
+            }
+            let mut index = (key.wrapping_mul(PHI) >> shift) as usize;
+            loop {
+                let slot = &mut entries[index];
+                if slot.value == 0 {
+                    slot.key = key;
+                    slot.value = 1;
+                    distinct += 1;
+                    if distinct > load_limit {
+                        return None;
+                    }
+                    prev_key = key;
+                    prev_index = index;
+                    break;
+                }
+                if slot.key == key {
+                    slot.value += 1;
+                    prev_key = key;
+                    prev_index = index;
+                    break;
+                }
+                index = (index + 1) & mask;
+            }
+        }
+
+        Some(Self {
+            entries,
+            shift,
+            mask,
+            distinct,
+        })
+    }
+
+    fn build_fixed<const C: usize>(slice: &[u8], cap: usize) -> Option<Self> {
         let pixel_count = slice.len() / C;
         if pixel_count == 0 {
             return None;
         }
         let slots = round_up_to_power_of_two(pixel_count.saturating_mul(2).min(MAX_SLOTS));
-        let load_limit = (slots / MAX_LOAD_DENOMINATOR * MAX_LOAD_NUMERATOR).max(1);
+        let load_limit = (slots / MAX_LOAD_DENOMINATOR * MAX_LOAD_NUMERATOR)
+            .max(1)
+            .min(cap.max(1));
         let shift = 32 - slots.trailing_zeros();
 
         let mut entries = vec![Slot::default(); slots];
@@ -107,7 +181,7 @@ impl Table {
             }
         }
 
-        Some(Table {
+        Some(Self {
             entries,
             shift,
             mask,
@@ -116,12 +190,10 @@ impl Table {
     }
 }
 
-/// 4-lane panel-packed `f32x4` palette for bit-exact nearest searches on `u8`
-/// inputs (`max_dist^2 = 260,100 < 2^24`), using algebraic `norm_sq - 2<p, c>`
-/// scoring and Voronoi inscribed-ball fast paths.
+/// 4-lane panel-packed `f32x4` palette reusing `emeans::assignment` half-norm dot kernels.
 ///
-/// Panel layout per 4 entries: `[r0..3, g0..3, b0..3, norm_sq0..3]` (`stride=16`)
-/// for RGB, or `[r0..3, g0..3, b0..3, a0..3, norm_sq0..3]` (`stride=20`) for RGBA.
+/// For `u8` inputs, `max(norm_sq) = 260,100 < 2^19`, so `0.5 * norm_sq - <p, c>`
+/// is exact in `f32` and matches strict `<` integer distance tie-breaking.
 pub(crate) struct PaletteLut {
     k_panels: usize,
     panels: Vec<f32>,
@@ -130,51 +202,36 @@ pub(crate) struct PaletteLut {
 
 impl PaletteLut {
     pub(crate) fn new(palette: &[u8], components: usize) -> Self {
-        let entries = palette.len() / components;
+        let coords: Vec<f32> = palette.iter().copied().map(f32::from).collect();
+        Self::from_f32(&coords, components)
+    }
+
+    pub(crate) fn from_f32(coords: &[f32], components: usize) -> Self {
+        let entries = coords.len() / components;
         let k_panels = entries.div_ceil(4);
-        let stride = if components == 4 { 20 } else { 16 };
+        let stride = (components + 1) * 4;
         let mut panels = vec![f32::INFINITY; k_panels * stride];
 
-        for (i, chunk) in palette.chunks_exact(components).enumerate() {
+        for (i, chunk) in coords.chunks_exact(components).enumerate() {
             let panel = (i >> 2) * stride;
             let lane = i & 3;
-            let rv = f32::from(chunk[0]);
-            let gv = f32::from(chunk[1]);
-            let bv = f32::from(chunk[2]);
-            panels[panel + lane] = rv;
-            panels[panel + 4 + lane] = gv;
-            panels[panel + 8 + lane] = bv;
-            let mut n2 = rv * rv + gv * gv + bv * bv;
-            if components == 4 {
-                let av = f32::from(chunk[3]);
-                panels[panel + 12 + lane] = av;
-                n2 += av * av;
-                panels[panel + 16 + lane] = n2;
-            } else {
-                panels[panel + 12 + lane] = n2;
+            let mut n2 = 0.0f32;
+            for (c, &v) in chunk.iter().enumerate() {
+                panels[panel + c * 4 + lane] = v;
+                n2 += v * v;
             }
+            panels[panel + components * 4 + lane] = 0.5 * n2;
         }
 
         let mut min_dist_sq = vec![f32::INFINITY; entries];
         for i in 0..entries {
             let ib = (i >> 2) * stride + (i & 3);
-            let ri = panels[ib];
-            let gi = panels[ib + 4];
-            let bi = panels[ib + 8];
-            let ai = if components == 4 {
-                panels[ib + 12]
-            } else {
-                0.0
-            };
             for j in (i + 1)..entries {
                 let jb = (j >> 2) * stride + (j & 3);
-                let dr = ri - panels[jb];
-                let dg = gi - panels[jb + 4];
-                let db = bi - panels[jb + 8];
-                let mut d2 = dr * dr + dg * dg + db * db;
-                if components == 4 {
-                    let da = ai - panels[jb + 12];
-                    d2 += da * da;
+                let mut d2 = 0.0f32;
+                for c in 0..components {
+                    let diff = panels[ib + c * 4] - panels[jb + c * 4];
+                    d2 += diff * diff;
                 }
                 if d2 < min_dist_sq[i] {
                     min_dist_sq[i] = d2;
@@ -193,257 +250,55 @@ impl PaletteLut {
     }
 
     #[inline(always)]
-    fn voronoi_hit_3(&self, p0: f32, p1: f32, p2: f32, hint: usize) -> bool {
-        let base = (hint >> 2) * 16 + (hint & 3);
-        let dr = p0 - self.panels[base];
-        let dg = p1 - self.panels[base + 4];
-        let db = p2 - self.panels[base + 8];
-        let d2 = dr * dr + dg * dg + db * db;
+    fn voronoi_hit<const C: usize>(&self, p: &[f32; C], hint: usize) -> bool {
+        let stride = (C + 1) * 4;
+        let base = (hint >> 2) * stride + (hint & 3);
+        let mut d2 = 0.0f32;
+        for (c, &val) in p.iter().enumerate() {
+            let diff = val - self.panels[base + c * 4];
+            d2 += diff * diff;
+        }
         4.0 * d2 < self.min_dist_sq[hint]
     }
 
     #[inline(always)]
-    fn voronoi_hit_4(&self, p0: f32, p1: f32, p2: f32, p3: f32, hint: usize) -> bool {
-        let base = (hint >> 2) * 20 + (hint & 3);
-        let dr = p0 - self.panels[base];
-        let dg = p1 - self.panels[base + 4];
-        let db = p2 - self.panels[base + 8];
-        let da = p3 - self.panels[base + 12];
-        let d2 = dr * dr + dg * dg + db * db + da * da;
-        4.0 * d2 < self.min_dist_sq[hint]
-    }
-
-    #[inline]
-    pub(crate) fn nearest_3<S: Simd>(&self, simd: S, p0: f32, p1: f32, p2: f32) -> usize {
-        let pr = f32x4::<S>::splat(simd, -2.0 * p0);
-        let pg = f32x4::<S>::splat(simd, -2.0 * p1);
-        let pb = f32x4::<S>::splat(simd, -2.0 * p2);
-
-        let mut best_score = f32x4::<S>::splat(simd, f32::INFINITY);
-        let mut best_idx = u32x4::<S>::splat(simd, 0);
-        let mut cur_idx = u32x4::<S>::from_slice(simd, &[0, 1, 2, 3]);
-        let step = u32x4::<S>::splat(simd, 4);
-
-        for panel in 0..self.k_panels {
-            let base = panel * 16;
-            let cr = f32x4::<S>::from_slice(simd, &self.panels[base..base + 4]);
-            let cg = f32x4::<S>::from_slice(simd, &self.panels[base + 4..base + 8]);
-            let cb = f32x4::<S>::from_slice(simd, &self.panels[base + 8..base + 12]);
-            let n2 = f32x4::<S>::from_slice(simd, &self.panels[base + 12..base + 16]);
-            let score = n2 + pr * cr + pg * cg + pb * cb;
-            let mask = score.simd_lt(best_score);
-            best_score = mask.select(score, best_score);
-            best_idx = mask.select(cur_idx, best_idx);
-            cur_idx += step;
+    fn nearest<const C: usize, S: Simd>(&self, simd: S, p: &[f32; C]) -> usize {
+        if C == 4 {
+            nearest_f32_4_dot(simd, p, &self.panels, self.k_panels)
+        } else {
+            nearest_f32_3_dot(simd, p, &self.panels, self.k_panels)
         }
-
-        reduce_min_f32x4(best_score, best_idx)
-    }
-
-    pub(crate) fn nearest_4x_3<S: Simd>(&self, simd: S, p: [[f32; 3]; 4]) -> [usize; 4] {
-        let p0r = f32x4::<S>::splat(simd, -2.0 * p[0][0]);
-        let p0g = f32x4::<S>::splat(simd, -2.0 * p[0][1]);
-        let p0b = f32x4::<S>::splat(simd, -2.0 * p[0][2]);
-        let p1r = f32x4::<S>::splat(simd, -2.0 * p[1][0]);
-        let p1g = f32x4::<S>::splat(simd, -2.0 * p[1][1]);
-        let p1b = f32x4::<S>::splat(simd, -2.0 * p[1][2]);
-        let p2r = f32x4::<S>::splat(simd, -2.0 * p[2][0]);
-        let p2g = f32x4::<S>::splat(simd, -2.0 * p[2][1]);
-        let p2b = f32x4::<S>::splat(simd, -2.0 * p[2][2]);
-        let p3r = f32x4::<S>::splat(simd, -2.0 * p[3][0]);
-        let p3g = f32x4::<S>::splat(simd, -2.0 * p[3][1]);
-        let p3b = f32x4::<S>::splat(simd, -2.0 * p[3][2]);
-
-        let inf = f32x4::<S>::splat(simd, f32::INFINITY);
-        let zero = u32x4::<S>::splat(simd, 0);
-        let mut b0 = inf;
-        let mut b1 = inf;
-        let mut b2 = inf;
-        let mut b3 = inf;
-        let mut i0 = zero;
-        let mut i1 = zero;
-        let mut i2 = zero;
-        let mut i3 = zero;
-        let mut cur_idx = u32x4::<S>::from_slice(simd, &[0, 1, 2, 3]);
-        let step = u32x4::<S>::splat(simd, 4);
-
-        for panel in 0..self.k_panels {
-            let base = panel * 16;
-            let cr = f32x4::<S>::from_slice(simd, &self.panels[base..base + 4]);
-            let cg = f32x4::<S>::from_slice(simd, &self.panels[base + 4..base + 8]);
-            let cb = f32x4::<S>::from_slice(simd, &self.panels[base + 8..base + 12]);
-            let n2 = f32x4::<S>::from_slice(simd, &self.panels[base + 12..base + 16]);
-
-            let s0 = n2 + p0r * cr + p0g * cg + p0b * cb;
-            let m0 = s0.simd_lt(b0);
-            b0 = m0.select(s0, b0);
-            i0 = m0.select(cur_idx, i0);
-
-            let s1 = n2 + p1r * cr + p1g * cg + p1b * cb;
-            let m1 = s1.simd_lt(b1);
-            b1 = m1.select(s1, b1);
-            i1 = m1.select(cur_idx, i1);
-
-            let s2 = n2 + p2r * cr + p2g * cg + p2b * cb;
-            let m2 = s2.simd_lt(b2);
-            b2 = m2.select(s2, b2);
-            i2 = m2.select(cur_idx, i2);
-
-            let s3 = n2 + p3r * cr + p3g * cg + p3b * cb;
-            let m3 = s3.simd_lt(b3);
-            b3 = m3.select(s3, b3);
-            i3 = m3.select(cur_idx, i3);
-
-            cur_idx += step;
-        }
-
-        [
-            reduce_min_f32x4(b0, i0),
-            reduce_min_f32x4(b1, i1),
-            reduce_min_f32x4(b2, i2),
-            reduce_min_f32x4(b3, i3),
-        ]
     }
 
     #[inline(always)]
-    pub(crate) fn nearest_3_with_hint<S: Simd>(
-        &self,
-        simd: S,
-        p0: f32,
-        p1: f32,
-        p2: f32,
-        hint: usize,
-    ) -> usize {
-        if self.voronoi_hit_3(p0, p1, p2, hint) {
-            return hint;
+    fn nearest_4x<const C: usize, S: Simd>(&self, simd: S, pts: [[f32; C]; 4]) -> [usize; 4] {
+        if C == 4 {
+            let rows = pts.map(|p| [p[0], p[1], p[2], p[3]]);
+            nearest_4x_f32_4_dot(simd, rows, &self.panels, self.k_panels)
+        } else {
+            let rows = pts.map(|p| [p[0], p[1], p[2]]);
+            nearest_4x_f32_3_dot(simd, rows, &self.panels, self.k_panels)
         }
-        self.nearest_3(simd, p0, p1, p2)
-    }
-
-    #[inline]
-    pub(crate) fn nearest_4<S: Simd>(&self, simd: S, p0: f32, p1: f32, p2: f32, p3: f32) -> usize {
-        let pr = f32x4::<S>::splat(simd, -2.0 * p0);
-        let pg = f32x4::<S>::splat(simd, -2.0 * p1);
-        let pb = f32x4::<S>::splat(simd, -2.0 * p2);
-        let pa = f32x4::<S>::splat(simd, -2.0 * p3);
-
-        let mut best_score = f32x4::<S>::splat(simd, f32::INFINITY);
-        let mut best_idx = u32x4::<S>::splat(simd, 0);
-        let mut cur_idx = u32x4::<S>::from_slice(simd, &[0, 1, 2, 3]);
-        let step = u32x4::<S>::splat(simd, 4);
-
-        for panel in 0..self.k_panels {
-            let base = panel * 20;
-            let cr = f32x4::<S>::from_slice(simd, &self.panels[base..base + 4]);
-            let cg = f32x4::<S>::from_slice(simd, &self.panels[base + 4..base + 8]);
-            let cb = f32x4::<S>::from_slice(simd, &self.panels[base + 8..base + 12]);
-            let ca = f32x4::<S>::from_slice(simd, &self.panels[base + 12..base + 16]);
-            let n2 = f32x4::<S>::from_slice(simd, &self.panels[base + 16..base + 20]);
-            let score = n2 + pr * cr + pg * cg + pb * cb + pa * ca;
-            let mask = score.simd_lt(best_score);
-            best_score = mask.select(score, best_score);
-            best_idx = mask.select(cur_idx, best_idx);
-            cur_idx += step;
-        }
-
-        reduce_min_f32x4(best_score, best_idx)
-    }
-
-    pub(crate) fn nearest_4x_4<S: Simd>(&self, simd: S, p: [[f32; 4]; 4]) -> [usize; 4] {
-        let p0r = f32x4::<S>::splat(simd, -2.0 * p[0][0]);
-        let p0g = f32x4::<S>::splat(simd, -2.0 * p[0][1]);
-        let p0b = f32x4::<S>::splat(simd, -2.0 * p[0][2]);
-        let p0a = f32x4::<S>::splat(simd, -2.0 * p[0][3]);
-        let p1r = f32x4::<S>::splat(simd, -2.0 * p[1][0]);
-        let p1g = f32x4::<S>::splat(simd, -2.0 * p[1][1]);
-        let p1b = f32x4::<S>::splat(simd, -2.0 * p[1][2]);
-        let p1a = f32x4::<S>::splat(simd, -2.0 * p[1][3]);
-        let p2r = f32x4::<S>::splat(simd, -2.0 * p[2][0]);
-        let p2g = f32x4::<S>::splat(simd, -2.0 * p[2][1]);
-        let p2b = f32x4::<S>::splat(simd, -2.0 * p[2][2]);
-        let p2a = f32x4::<S>::splat(simd, -2.0 * p[2][3]);
-        let p3r = f32x4::<S>::splat(simd, -2.0 * p[3][0]);
-        let p3g = f32x4::<S>::splat(simd, -2.0 * p[3][1]);
-        let p3b = f32x4::<S>::splat(simd, -2.0 * p[3][2]);
-        let p3a = f32x4::<S>::splat(simd, -2.0 * p[3][3]);
-
-        let inf = f32x4::<S>::splat(simd, f32::INFINITY);
-        let zero = u32x4::<S>::splat(simd, 0);
-        let mut b0 = inf;
-        let mut b1 = inf;
-        let mut b2 = inf;
-        let mut b3 = inf;
-        let mut i0 = zero;
-        let mut i1 = zero;
-        let mut i2 = zero;
-        let mut i3 = zero;
-        let mut cur_idx = u32x4::<S>::from_slice(simd, &[0, 1, 2, 3]);
-        let step = u32x4::<S>::splat(simd, 4);
-
-        for panel in 0..self.k_panels {
-            let base = panel * 20;
-            let cr = f32x4::<S>::from_slice(simd, &self.panels[base..base + 4]);
-            let cg = f32x4::<S>::from_slice(simd, &self.panels[base + 4..base + 8]);
-            let cb = f32x4::<S>::from_slice(simd, &self.panels[base + 8..base + 12]);
-            let ca = f32x4::<S>::from_slice(simd, &self.panels[base + 12..base + 16]);
-            let n2 = f32x4::<S>::from_slice(simd, &self.panels[base + 16..base + 20]);
-
-            let s0 = n2 + p0r * cr + p0g * cg + p0b * cb + p0a * ca;
-            let m0 = s0.simd_lt(b0);
-            b0 = m0.select(s0, b0);
-            i0 = m0.select(cur_idx, i0);
-
-            let s1 = n2 + p1r * cr + p1g * cg + p1b * cb + p1a * ca;
-            let m1 = s1.simd_lt(b1);
-            b1 = m1.select(s1, b1);
-            i1 = m1.select(cur_idx, i1);
-
-            let s2 = n2 + p2r * cr + p2g * cg + p2b * cb + p2a * ca;
-            let m2 = s2.simd_lt(b2);
-            b2 = m2.select(s2, b2);
-            i2 = m2.select(cur_idx, i2);
-
-            let s3 = n2 + p3r * cr + p3g * cg + p3b * cb + p3a * ca;
-            let m3 = s3.simd_lt(b3);
-            b3 = m3.select(s3, b3);
-            i3 = m3.select(cur_idx, i3);
-
-            cur_idx += step;
-        }
-
-        [
-            reduce_min_f32x4(b0, i0),
-            reduce_min_f32x4(b1, i1),
-            reduce_min_f32x4(b2, i2),
-            reduce_min_f32x4(b3, i3),
-        ]
-    }
-
-    #[inline(always)]
-    pub(crate) fn nearest_4_with_hint<S: Simd>(
-        &self,
-        simd: S,
-        p0: f32,
-        p1: f32,
-        p2: f32,
-        p3: f32,
-        hint: usize,
-    ) -> usize {
-        if self.voronoi_hit_4(p0, p1, p2, p3, hint) {
-            return hint;
-        }
-        self.nearest_4(simd, p0, p1, p2, p3)
     }
 }
 
 /// Collapses `slice` into distinct values with weights, or returns `None` when the
 /// input repeats too little for the reduction to pay.
 pub fn collapse(slice: &[u8], components: usize) -> Option<Collapsed> {
-    let table = Table::build(slice, components)?;
-    let distinct = table.distinct;
+    collapse_with_cap(slice, components, usize::MAX)
+}
 
+/// Like [`collapse`], but bails out once distinct colours exceed `distinct_cap`.
+pub fn collapse_with_cap(
+    slice: &[u8],
+    components: usize,
+    distinct_cap: usize,
+) -> Option<Collapsed> {
+    let table = Table::build_with_cap(slice, components, distinct_cap)?;
+    let distinct = table.distinct;
     let mut points = Vec::with_capacity(distinct * components);
     let mut weights = Vec::with_capacity(distinct);
+
     for slot in &table.entries {
         if slot.value == 0 {
             continue;
@@ -461,28 +316,173 @@ pub fn collapse(slice: &[u8], components: usize) -> Option<Collapsed> {
     })
 }
 
-#[inline(always)]
-fn unpack_rgb(key: u32) -> [f32; 3] {
-    [
-        f32::from((key >> 16) as u8),
-        f32::from((key >> 8) as u8),
-        f32::from(key as u8),
-    ]
-}
+/// Collapses `slice` directly into `f32` distinct rows with `f64` weights.
+pub fn collapse_f32_with_cap(
+    slice: &[u8],
+    components: usize,
+    distinct_cap: usize,
+) -> Option<(Vec<f32>, Vec<f64>)> {
+    let table = Table::build_with_cap(slice, components, distinct_cap)?;
+    let distinct = table.distinct;
+    let mut points = Vec::with_capacity(distinct * components);
+    let mut weights = Vec::with_capacity(distinct);
 
-#[inline(always)]
-fn unpack_rgba(key: u32) -> [f32; 4] {
-    [
-        f32::from((key >> 24) as u8),
-        f32::from((key >> 16) as u8),
-        f32::from((key >> 8) as u8),
-        f32::from(key as u8),
-    ]
+    for slot in &table.entries {
+        if slot.value == 0 {
+            continue;
+        }
+        for component in (0..components).rev() {
+            points.push(f32::from((slot.key >> (component * 8)) as u8));
+        }
+        weights.push(f64::from(slot.value));
+    }
+
+    Some((points, weights))
 }
 
 /// A colour to the palette entry it becomes, resolved once per distinct colour.
-pub(crate) struct PaletteMap {
-    table: Table,
+pub(crate) enum PaletteMap {
+    /// Compact 1 MB packed `u32` table for `C == 3 && k <= 255`: `((entry + 1) << 24) | rgb24`.
+    RgbPacked {
+        entries: Vec<u32>,
+        shift: u32,
+        mask: usize,
+    },
+    Generic {
+        table: Table,
+    },
+}
+
+fn resolve_slots<const C: usize, S: Simd>(simd: S, entries: &mut [Slot], lut: &PaletteLut) {
+    let mut buf = [0usize; 4];
+    let mut buf_len = 0usize;
+
+    for slot_idx in 0..entries.len() {
+        if entries[slot_idx].value == 0 {
+            continue;
+        }
+        buf[buf_len] = slot_idx;
+        buf_len += 1;
+        if buf_len == 4 {
+            let pts = buf.map(|idx| unpack_key::<C>(entries[idx].key));
+            let res = lut.nearest_4x::<C, S>(simd, pts);
+            for m in 0..4 {
+                entries[buf[m]].value = res[m] as u32 + 1;
+            }
+            buf_len = 0;
+        }
+    }
+    for &slot_idx in &buf[..buf_len] {
+        let pt = unpack_key::<C>(entries[slot_idx].key);
+        entries[slot_idx].value = lut.nearest::<C, S>(simd, &pt) as u32 + 1;
+    }
+}
+
+fn resolve_slots_oklab<S: Simd>(simd: S, entries: &mut [Slot], lut: &PaletteLut) {
+    let mut buf = [0usize; 4];
+    let mut buf_len = 0usize;
+
+    for slot_idx in 0..entries.len() {
+        if entries[slot_idx].value == 0 {
+            continue;
+        }
+        buf[buf_len] = slot_idx;
+        buf_len += 1;
+        if buf_len == 4 {
+            let rgbs = buf.map(|idx| {
+                let k = entries[idx].key;
+                [(k >> 16) as u8, (k >> 8) as u8, k as u8]
+            });
+            let labs = srgb_u8_to_oklab_4x_f32(simd, rgbs);
+            let res = lut.nearest_4x::<3, S>(simd, labs);
+            for m in 0..4 {
+                entries[buf[m]].value = res[m] as u32 + 1;
+            }
+            buf_len = 0;
+        }
+    }
+    for &slot_idx in &buf[..buf_len] {
+        let k = entries[slot_idx].key;
+        let [l, a, b] = srgb_u8_to_oklab((k >> 16) as u8, (k >> 8) as u8, k as u8);
+        entries[slot_idx].value =
+            lut.nearest::<3, S>(simd, &[l as f32, a as f32, b as f32]) as u32 + 1;
+    }
+}
+
+fn build_rgb_packed(slice: &[u8], cap: usize, lut: &PaletteLut) -> Option<PaletteMap> {
+    let pixel_count = slice.len() / 3;
+    if pixel_count == 0 {
+        return None;
+    }
+    let slots = round_up_to_power_of_two(pixel_count.saturating_mul(2).min(MAX_SLOTS));
+    let load_limit = (slots / MAX_LOAD_DENOMINATOR * MAX_LOAD_NUMERATOR)
+        .max(1)
+        .min(cap.max(1));
+    let shift = 32 - slots.trailing_zeros();
+    let mask = slots - 1;
+
+    // Bit 24..32 == 0 marks empty; occupied during build holds `0x0100_0000 | rgb24`.
+    let mut entries = vec![0u32; slots];
+    let mut distinct = 0usize;
+    let mut prev_key = key_of_fixed::<3>(&slice[..3]) ^ 1;
+
+    for pixel in slice.as_chunks::<3>().0 {
+        let key = key_of_fixed::<3>(pixel);
+        if key == prev_key {
+            continue;
+        }
+        prev_key = key;
+        let tag = 0x0100_0000 | key;
+        let mut index = (key.wrapping_mul(PHI) >> shift) as usize;
+        loop {
+            let cur = entries[index];
+            if cur == 0 {
+                entries[index] = tag;
+                distinct += 1;
+                if distinct > load_limit {
+                    return None;
+                }
+                break;
+            }
+            if cur == tag {
+                break;
+            }
+            index = (index + 1) & mask;
+        }
+    }
+
+    dispatch!(Level::baseline(), simd => {
+        let mut buf = [0usize; 4];
+        let mut buf_len = 0usize;
+        for slot_idx in 0..entries.len() {
+            if entries[slot_idx] == 0 {
+                continue;
+            }
+            buf[buf_len] = slot_idx;
+            buf_len += 1;
+            if buf_len == 4 {
+                let pts = buf.map(|idx| unpack_key::<3>(entries[idx] & 0x00ff_ffff));
+                let res = lut.nearest_4x::<3, _>(simd, pts);
+                for m in 0..4 {
+                    let key = entries[buf[m]] & 0x00ff_ffff;
+                    entries[buf[m]] = ((res[m] as u32 + 1) << 24) | key;
+                }
+                buf_len = 0;
+            }
+        }
+        for &slot_idx in &buf[..buf_len] {
+            let key = entries[slot_idx] & 0x00ff_ffff;
+            let pt = unpack_key::<3>(key);
+            let res = lut.nearest::<3, _>(simd, &pt);
+            entries[slot_idx] = ((res as u32 + 1) << 24) | key;
+        }
+    });
+
+    Some(PaletteMap::RgbPacked {
+        entries,
+        shift,
+        mask,
+    })
 }
 
 impl PaletteMap {
@@ -490,248 +490,234 @@ impl PaletteMap {
         if palette.is_empty() {
             return None;
         }
-        let mut table = Table::build(slice, components)?;
+        let pixel_count = slice.len() / components;
+        let cap = if pixel_count >= 1024 {
+            pixel_count / 2
+        } else {
+            usize::MAX
+        };
         let lut = PaletteLut::new(palette, components);
-        let level = Level::baseline();
-
-        dispatch!(level, simd => {
-            let mut buf = [0usize; 4];
-            let mut buf_len = 0usize;
-            if components == 3 {
-                for slot_idx in 0..table.entries.len() {
-                    if table.entries[slot_idx].value != 0 {
-                        buf[buf_len] = slot_idx;
-                        buf_len += 1;
-                        if buf_len == 4 {
-                            let pts = [
-                                unpack_rgb(table.entries[buf[0]].key),
-                                unpack_rgb(table.entries[buf[1]].key),
-                                unpack_rgb(table.entries[buf[2]].key),
-                                unpack_rgb(table.entries[buf[3]].key),
-                            ];
-                            let res = lut.nearest_4x_3(simd, pts);
-                            for m in 0..4 {
-                                table.entries[buf[m]].value = res[m] as u32 + 1;
-                            }
-                            buf_len = 0;
-                        }
-                    }
-                }
-                for &slot_idx in &buf[..buf_len] {
-                    let [p0, p1, p2] = unpack_rgb(table.entries[slot_idx].key);
-                    table.entries[slot_idx].value = lut.nearest_3(simd, p0, p1, p2) as u32 + 1;
-                }
+        if components == 3 && palette.len() / 3 <= 255 {
+            return build_rgb_packed(slice, cap, &lut);
+        }
+        let mut table = Table::build_with_cap(slice, components, cap)?;
+        dispatch!(Level::baseline(), simd => {
+            if components == 4 {
+                resolve_slots::<4, _>(simd, &mut table.entries, &lut);
             } else {
-                for slot_idx in 0..table.entries.len() {
-                    if table.entries[slot_idx].value != 0 {
-                        buf[buf_len] = slot_idx;
-                        buf_len += 1;
-                        if buf_len == 4 {
-                            let pts = [
-                                unpack_rgba(table.entries[buf[0]].key),
-                                unpack_rgba(table.entries[buf[1]].key),
-                                unpack_rgba(table.entries[buf[2]].key),
-                                unpack_rgba(table.entries[buf[3]].key),
-                            ];
-                            let res = lut.nearest_4x_4(simd, pts);
-                            for m in 0..4 {
-                                table.entries[buf[m]].value = res[m] as u32 + 1;
-                            }
-                            buf_len = 0;
-                        }
-                    }
-                }
-                for &slot_idx in &buf[..buf_len] {
-                    let [p0, p1, p2, p3] = unpack_rgba(table.entries[slot_idx].key);
-                    table.entries[slot_idx].value = lut.nearest_4(simd, p0, p1, p2, p3) as u32 + 1;
-                }
+                resolve_slots::<3, _>(simd, &mut table.entries, &lut);
             }
         });
-
-        Some(PaletteMap { table })
+        Some(PaletteMap::Generic { table })
     }
 
     #[inline(always)]
-    pub(crate) fn lookup_fixed<const C: usize>(&self, pixel: &[u8]) -> usize {
-        let key = key_of_fixed::<C>(pixel);
-        let table = &self.table;
-
-        let mut index = (key.wrapping_mul(PHI) >> table.shift) as usize;
-        loop {
-            let slot = table.entries[index];
-            if slot.key == key {
-                return (slot.value - 1) as usize;
+    pub(crate) fn lookup_key(&self, key: u32) -> usize {
+        match self {
+            PaletteMap::RgbPacked {
+                entries,
+                shift,
+                mask,
+            } => {
+                let mut index = (key.wrapping_mul(PHI) >> *shift) as usize;
+                loop {
+                    let slot = entries[index];
+                    if slot == 0 {
+                        return 0;
+                    }
+                    if (slot & 0x00ff_ffff) == key {
+                        return ((slot >> 24) - 1) as usize;
+                    }
+                    index = (index + 1) & *mask;
+                }
             }
-            if slot.value == 0 {
-                return 0;
+            PaletteMap::Generic { table } => {
+                let mut index = (key.wrapping_mul(PHI) >> table.shift) as usize;
+                loop {
+                    let slot = table.entries[index];
+                    if slot.value == 0 {
+                        return 0;
+                    }
+                    if slot.key == key {
+                        return (slot.value - 1) as usize;
+                    }
+                    index = (index + 1) & table.mask;
+                }
             }
-            index = (index + 1) & table.mask;
         }
     }
+}
+
+fn scan_table<const C: usize, T: Copy>(
+    pixels: &[u8],
+    map: &PaletteMap,
+    out: &mut [T],
+    emit: impl Fn(usize) -> T,
+) {
+    let mut prev_key = key_of_fixed::<C>(&pixels[..C]) ^ 1;
+    let mut prev_val = emit(0);
+    for (pixel, slot) in pixels.as_chunks::<C>().0.iter().zip(out.iter_mut()) {
+        let key = key_of_fixed::<C>(pixel);
+        if key != prev_key {
+            prev_key = key;
+            prev_val = emit(map.lookup_key(key));
+        }
+        *slot = prev_val;
+    }
+}
+
+#[inline(always)]
+fn scan_fallback<const C: usize, T: Copy>(
+    pixels: &[u8],
+    lut: &PaletteLut,
+    out: &mut [T],
+    emit: impl Fn(usize) -> T,
+) {
+    let mut prev = 0usize;
+    let mut q_idx = [0usize; 4];
+    let mut q_pts = [[0.0f32; C]; 4];
+    let mut q_len = 0usize;
+
+    dispatch!(Level::baseline(), simd => {
+        for (px_i, pixel) in pixels.as_chunks::<C>().0.iter().enumerate() {
+            let mut pt = [0.0f32; C];
+            for (dst, &src) in pt.iter_mut().zip(pixel.iter()) {
+                *dst = f32::from(src);
+            }
+            if lut.voronoi_hit::<C>(&pt, prev) {
+                out[px_i] = emit(prev);
+            } else {
+                q_idx[q_len] = px_i;
+                q_pts[q_len] = pt;
+                q_len += 1;
+                if q_len == 4 {
+                    let res = lut.nearest_4x::<C, _>(simd, q_pts);
+                    for m in 0..4 {
+                        out[q_idx[m]] = emit(res[m]);
+                    }
+                    prev = res[3];
+                    q_len = 0;
+                }
+            }
+        }
+        for m in 0..q_len {
+            let res = lut.nearest::<C, _>(simd, &q_pts[m]);
+            out[q_idx[m]] = emit(res);
+        }
+    });
+}
+
+fn map_dispatch<T: Copy + Default>(
+    pixels: &[u8],
+    palette: &[u8],
+    components: usize,
+    emit: impl Fn(usize) -> T,
+) -> Vec<T> {
+    let pixel_count = pixels.len() / components;
+    if pixel_count == 0 {
+        return Vec::new();
+    }
+    let map = PaletteMap::build(pixels, components, palette);
+    let mut out = vec![T::default(); pixel_count];
+    match (map, components) {
+        (Some(map), 4) => scan_table::<4, T>(pixels, &map, &mut out, emit),
+        (Some(map), _) => scan_table::<3, T>(pixels, &map, &mut out, emit),
+        (None, 4) => scan_fallback::<4, T>(pixels, &PaletteLut::new(palette, 4), &mut out, emit),
+        (None, _) => scan_fallback::<3, T>(pixels, &PaletteLut::new(palette, 3), &mut out, emit),
+    }
+    out
 }
 
 /// Maps packed pixels onto an RGBA buffer ready for `putImageData`.
 pub(crate) fn map_to_rgba(pixels: &[u8], palette: &[u8], components: usize) -> Vec<u8> {
-    let pixel_count = pixels.len() / components;
-    if pixel_count == 0 {
+    if pixels.is_empty() {
         return Vec::new();
     }
-
-    let palette_rgba: Vec<[u8; 4]> = palette
-        .chunks_exact(components)
-        .map(|entry| {
-            [
-                entry[0],
-                entry[1],
-                entry[2],
-                if components == 4 { entry[3] } else { 255 },
-            ]
-        })
-        .collect();
-
-    let mut output = vec![0u8; pixel_count * 4];
-    let out_rows = output.as_chunks_mut::<4>().0;
-    let map = PaletteMap::build(pixels, components, palette);
-
-    match (map, components) {
-        (Some(table), 4) => {
-            let mut prev_key = key_of_fixed::<4>(&pixels[..4]) ^ 1;
-            let mut prev_val = [0u8; 4];
-            for (pixel, out) in pixels.as_chunks::<4>().0.iter().zip(out_rows.iter_mut()) {
-                let key = key_of_fixed::<4>(pixel);
-                if key != prev_key {
-                    prev_key = key;
-                    prev_val = palette_rgba[table.lookup_fixed::<4>(pixel)];
-                }
-                *out = prev_val;
-            }
-        }
-        (Some(table), _) => {
-            let mut prev_key = key_of_fixed::<3>(&pixels[..3]) ^ 1;
-            let mut prev_val = [0u8; 4];
-            for (pixel, out) in pixels.as_chunks::<3>().0.iter().zip(out_rows.iter_mut()) {
-                let key = key_of_fixed::<3>(pixel);
-                if key != prev_key {
-                    prev_key = key;
-                    prev_val = palette_rgba[table.lookup_fixed::<3>(pixel)];
-                }
-                *out = prev_val;
-            }
-        }
-        (None, 4) => {
-            let lut = PaletteLut::new(palette, 4);
-            let level = Level::baseline();
-            let mut prev = 0usize;
-            dispatch!(level, simd => {
-                for (pixel, out) in pixels.as_chunks::<4>().0.iter().zip(out_rows.iter_mut()) {
-                    prev = lut.nearest_4_with_hint(
-                        simd,
-                        f32::from(pixel[0]),
-                        f32::from(pixel[1]),
-                        f32::from(pixel[2]),
-                        f32::from(pixel[3]),
-                        prev,
-                    );
-                    *out = palette_rgba[prev];
-                }
-            });
-        }
-        (None, _) => {
-            let lut = PaletteLut::new(palette, 3);
-            let level = Level::baseline();
-            let mut prev = 0usize;
-            dispatch!(level, simd => {
-                for (pixel, out) in pixels.as_chunks::<3>().0.iter().zip(out_rows.iter_mut()) {
-                    prev = lut.nearest_3_with_hint(
-                        simd,
-                        f32::from(pixel[0]),
-                        f32::from(pixel[1]),
-                        f32::from(pixel[2]),
-                        prev,
-                    );
-                    *out = palette_rgba[prev];
-                }
-            });
-        }
-    }
-
-    output
+    let palette_rgba = palette_to_rgba(palette, components);
+    map_dispatch(pixels, palette, components, |idx| palette_rgba[idx]).into_flattened()
 }
 
 /// Maps each packed pixel to its nearest palette entry index.
 pub(crate) fn map_to_indices(pixels: &[u8], palette: &[u8], components: usize) -> Vec<u32> {
+    map_dispatch(pixels, palette, components, |idx| idx as u32)
+}
+
+/// Maps packed pixels onto an RGBA buffer choosing nearest palette entries in OKLab space.
+pub(crate) fn map_to_rgba_oklab(pixels: &[u8], palette: &[u8], components: usize) -> Vec<u8> {
     let pixel_count = pixels.len() / components;
     if pixel_count == 0 {
         return Vec::new();
     }
-
-    let mut indices = vec![0u32; pixel_count];
-    match (PaletteMap::build(pixels, components, palette), components) {
-        (Some(table), 4) => {
-            let mut prev_key = key_of_fixed::<4>(&pixels[..4]) ^ 1;
-            let mut prev_val = 0u32;
-            for (pixel, out) in pixels.as_chunks::<4>().0.iter().zip(indices.iter_mut()) {
-                let key = key_of_fixed::<4>(pixel);
-                if key != prev_key {
-                    prev_key = key;
-                    prev_val = table.lookup_fixed::<4>(pixel) as u32;
-                }
-                *out = prev_val;
-            }
-        }
-        (Some(table), _) => {
-            let mut prev_key = key_of_fixed::<3>(&pixels[..3]) ^ 1;
-            let mut prev_val = 0u32;
-            for (pixel, out) in pixels.as_chunks::<3>().0.iter().zip(indices.iter_mut()) {
-                let key = key_of_fixed::<3>(pixel);
-                if key != prev_key {
-                    prev_key = key;
-                    prev_val = table.lookup_fixed::<3>(pixel) as u32;
-                }
-                *out = prev_val;
-            }
-        }
-        (None, 4) => {
-            let lut = PaletteLut::new(palette, 4);
-            let level = Level::baseline();
-            let mut prev = 0usize;
-            dispatch!(level, simd => {
-                for (pixel, out) in pixels.as_chunks::<4>().0.iter().zip(indices.iter_mut()) {
-                    prev = lut.nearest_4_with_hint(
-                        simd,
-                        f32::from(pixel[0]),
-                        f32::from(pixel[1]),
-                        f32::from(pixel[2]),
-                        f32::from(pixel[3]),
-                        prev,
-                    );
-                    *out = prev as u32;
-                }
-            });
-        }
-        (None, _) => {
-            let lut = PaletteLut::new(palette, 3);
-            let level = Level::baseline();
-            let mut prev = 0usize;
-            dispatch!(level, simd => {
-                for (pixel, out) in pixels.as_chunks::<3>().0.iter().zip(indices.iter_mut()) {
-                    prev = lut.nearest_3_with_hint(
-                        simd,
-                        f32::from(pixel[0]),
-                        f32::from(pixel[1]),
-                        f32::from(pixel[2]),
-                        prev,
-                    );
-                    *out = prev as u32;
-                }
-            });
-        }
+    let palette_rgba = palette_to_rgba(palette, components);
+    let mut palette_lab = Vec::with_capacity(palette_rgba.len() * 3);
+    for entry in &palette_rgba {
+        let [l, a, b] = srgb_u8_to_oklab(entry[0], entry[1], entry[2]);
+        palette_lab.extend_from_slice(&[l as f32, a as f32, b as f32]);
     }
-    indices
+    let lut = PaletteLut::from_f32(&palette_lab, 3);
+    let cap = if pixel_count >= 1024 {
+        pixel_count * 3 / 4
+    } else {
+        usize::MAX
+    };
+    let table_opt = Table::build_rgb_keys(pixels, components, cap);
+    let mut out = vec![[0u8; 4]; pixel_count];
+
+    if let Some(mut table) = table_opt {
+        dispatch!(Level::baseline(), simd => {
+            resolve_slots_oklab(simd, &mut table.entries, &lut);
+        });
+        let map = PaletteMap::Generic { table };
+        let mut prev_key = key_of_fixed::<3>(&pixels[..3]) ^ 1;
+        let mut prev_val = palette_rgba[0];
+        for (pixel, slot) in pixels.chunks_exact(components).zip(out.iter_mut()) {
+            let key = key_of_fixed::<3>(pixel);
+            if key != prev_key {
+                prev_key = key;
+                prev_val = palette_rgba[map.lookup_key(key)];
+            }
+            *slot = prev_val;
+        }
+    } else {
+        dispatch!(Level::baseline(), simd => {
+            let mut prev_key = key_of_fixed::<3>(&pixels[..3]) ^ 1;
+            let mut prev_idx = 0usize;
+            let mut q_idx = [0usize; 4];
+            let mut q_rgb = [[0u8; 3]; 4];
+            let mut q_len = 0usize;
+
+            for (px_i, pixel) in pixels.chunks_exact(components).enumerate() {
+                let key = key_of_fixed::<3>(pixel);
+                if key == prev_key {
+                    out[px_i] = palette_rgba[prev_idx];
+                    continue;
+                }
+                q_idx[q_len] = px_i;
+                q_rgb[q_len] = [pixel[0], pixel[1], pixel[2]];
+                q_len += 1;
+                if q_len == 4 {
+                    let labs = srgb_u8_to_oklab_4x_f32(simd, q_rgb);
+                    let res = lut.nearest_4x::<3, _>(simd, labs);
+                    for m in 0..4 {
+                        out[q_idx[m]] = palette_rgba[res[m]];
+                    }
+                    prev_idx = res[3];
+                    prev_key = key_of_fixed::<3>(&q_rgb[3]);
+                    q_len = 0;
+                }
+            }
+            for m in 0..q_len {
+                let [l, a, b] = srgb_u8_to_oklab(q_rgb[m][0], q_rgb[m][1], q_rgb[m][2]);
+                let idx = lut.nearest::<3, _>(simd, &[l as f32, a as f32, b as f32]);
+                out[q_idx[m]] = palette_rgba[idx];
+            }
+        });
+    }
+
+    out.into_flattened()
 }
 
-/// Maps packed pixels onto a palette with Floyd–Steinberg error diffusion,
-/// returning an RGBA buffer ready for `putImageData`.
+/// Maps packed pixels onto a palette with Floyd–Steinberg error diffusion.
 pub(crate) fn map_to_rgba_dithered(
     pixels: &[u8],
     width: usize,
@@ -743,33 +729,12 @@ pub(crate) fn map_to_rgba_dithered(
         return Vec::new();
     }
 
-    let palette_rgba: Vec<[u8; 4]> = palette
-        .chunks_exact(components)
-        .map(|entry| {
-            [
-                entry[0],
-                entry[1],
-                entry[2],
-                if components == 4 { entry[3] } else { 255 },
-            ]
-        })
-        .collect();
-    let palette_f32: Vec<[f32; 4]> = palette_rgba
-        .iter()
-        .map(|entry| {
-            [
-                f32::from(entry[0]),
-                f32::from(entry[1]),
-                f32::from(entry[2]),
-                f32::from(entry[3]),
-            ]
-        })
-        .collect();
+    let palette_rgba = palette_to_rgba(palette, components);
+    let palette_f32: Vec<[f32; 4]> = palette_rgba.iter().map(|e| e.map(f32::from)).collect();
     let lut = PaletteLut::new(palette, components);
     let mut output = vec![0u8; width * height * 4];
-    let level = Level::baseline();
 
-    dispatch!(level, simd => {
+    dispatch!(Level::baseline(), simd => {
         if components == 4 {
             dither_fixed::<4, _>(simd, pixels, width, height, &lut, &palette_rgba, &palette_f32, &mut output);
         } else {
@@ -792,24 +757,36 @@ fn dither_fixed<const C: usize, S: Simd>(
     output: &mut [u8],
 ) {
     let mut cur_err = vec![[0.0f32; 4]; width + 2];
-    let mut next_err = vec![[0.0f32; 4]; width + 2];
-    let mut cache = vec![(0u32, 0u32); 4096];
+    let compact_cache = C == 3 && palette_rgba.len() <= 255;
+    let mut cache_u32 = if compact_cache {
+        vec![0u32; 4096]
+    } else {
+        Vec::new()
+    };
+    let mut cache_pair = if compact_cache {
+        Vec::new()
+    } else {
+        vec![(0u32, 0u32); 4096]
+    };
     let out_rows = output.as_chunks_mut::<4>().0;
     let in_rows = pixels.as_chunks::<C>().0;
     let mut prev_entry = 0usize;
     let mut prev2_entry = 0usize;
 
+    let zero = f32x4::<S>::splat(simd, 0.0);
     let w7 = f32x4::<S>::splat(simd, 7.0 / 16.0);
     let w3 = f32x4::<S>::splat(simd, 3.0 / 16.0);
     let w5 = f32x4::<S>::splat(simd, 5.0 / 16.0);
     let w1 = f32x4::<S>::splat(simd, 1.0 / 16.0);
 
     for y in 0..height {
-        next_err.fill([0.0f32; 4]);
+        let mut right_err = zero;
+        let mut n_prev = zero;
+        let mut n_cur = zero;
         let row_start = y * width;
         for x in 0..width {
             let px = &in_rows[row_start + x];
-            let err = cur_err[x + 1];
+            let err = f32x4::<S>::from_slice(simd, &cur_err[x + 1]) + right_err;
 
             let t0 = (f32::from(px[0]) + err[0]).clamp(0.0, 255.0);
             let t1 = (f32::from(px[1]) + err[1]).clamp(0.0, 255.0);
@@ -817,44 +794,56 @@ fn dither_fixed<const C: usize, S: Simd>(
             let t3 = if C == 4 {
                 (f32::from(px[3]) + err[3]).clamp(0.0, 255.0)
             } else {
-                0.0
+                255.0
             };
 
-            let r0 = t0.round();
-            let r1 = t1.round();
-            let r2 = t2.round();
-            let r3 = if C == 4 { t3.round() } else { 0.0 };
-
+            let r = [
+                t0.round_ties_even(),
+                t1.round_ties_even(),
+                t2.round_ties_even(),
+                if C == 4 { t3.round_ties_even() } else { 0.0 },
+            ];
             let qkey = if C == 4 {
-                u32::from_be_bytes([r0 as u8, r1 as u8, r2 as u8, r3 as u8])
+                u32::from_be_bytes([r[0] as u8, r[1] as u8, r[2] as u8, r[3] as u8])
             } else {
-                (u32::from(r0 as u8) << 16) | (u32::from(r1 as u8) << 8) | u32::from(r2 as u8)
+                (u32::from(r[0] as u8) << 16) | (u32::from(r[1] as u8) << 8) | u32::from(r[2] as u8)
             };
 
             let slot_idx = (qkey.wrapping_mul(PHI) >> 20) as usize;
-            let cached = cache[slot_idx];
-            let entry = if cached.1 != 0 && cached.0 == qkey {
-                (cached.1 - 1) as usize
-            } else {
-                let resolved = if C == 4 {
-                    if lut.voronoi_hit_4(r0, r1, r2, r3, prev_entry) {
+            let entry = if compact_cache {
+                let cached = cache_u32[slot_idx];
+                if cached != 0 && (cached & 0x00ff_ffff) == qkey {
+                    ((cached >> 24) - 1) as usize
+                } else {
+                    let mut pt = [0.0f32; C];
+                    pt.copy_from_slice(&r[..C]);
+                    let resolved = if lut.voronoi_hit::<C>(&pt, prev_entry) {
                         prev_entry
-                    } else if prev2_entry != prev_entry
-                        && lut.voronoi_hit_4(r0, r1, r2, r3, prev2_entry)
-                    {
+                    } else if prev2_entry != prev_entry && lut.voronoi_hit::<C>(&pt, prev2_entry) {
                         prev2_entry
                     } else {
-                        lut.nearest_4(simd, r0, r1, r2, r3)
-                    }
-                } else if lut.voronoi_hit_3(r0, r1, r2, prev_entry) {
-                    prev_entry
-                } else if prev2_entry != prev_entry && lut.voronoi_hit_3(r0, r1, r2, prev2_entry) {
-                    prev2_entry
+                        lut.nearest::<C, S>(simd, &pt)
+                    };
+                    cache_u32[slot_idx] = ((resolved as u32 + 1) << 24) | qkey;
+                    resolved
+                }
+            } else {
+                let cached = cache_pair[slot_idx];
+                if cached.1 != 0 && cached.0 == qkey {
+                    (cached.1 - 1) as usize
                 } else {
-                    lut.nearest_3(simd, r0, r1, r2)
-                };
-                cache[slot_idx] = (qkey, resolved as u32 + 1);
-                resolved
+                    let mut pt = [0.0f32; C];
+                    pt.copy_from_slice(&r[..C]);
+                    let resolved = if lut.voronoi_hit::<C>(&pt, prev_entry) {
+                        prev_entry
+                    } else if prev2_entry != prev_entry && lut.voronoi_hit::<C>(&pt, prev2_entry) {
+                        prev2_entry
+                    } else {
+                        lut.nearest::<C, S>(simd, &pt)
+                    };
+                    cache_pair[slot_idx] = (qkey, resolved as u32 + 1);
+                    resolved
+                }
             };
 
             if entry != prev_entry {
@@ -863,20 +852,16 @@ fn dither_fixed<const C: usize, S: Simd>(
             }
 
             out_rows[row_start + x] = palette_rgba[entry];
-            let chosen = &palette_f32[entry];
             let e = f32x4::<S>::from_slice(simd, &[t0, t1, t2, t3])
-                - f32x4::<S>::from_slice(simd, chosen);
+                - f32x4::<S>::from_slice(simd, &palette_f32[entry]);
 
-            let c_right = f32x4::<S>::from_slice(simd, &cur_err[x + 2]) + e * w7;
-            let n_left = f32x4::<S>::from_slice(simd, &next_err[x]) + e * w3;
-            let n_mid = f32x4::<S>::from_slice(simd, &next_err[x + 1]) + e * w5;
-            let n_right = f32x4::<S>::from_slice(simd, &next_err[x + 2]) + e * w1;
-
-            cur_err[x + 2] = [c_right[0], c_right[1], c_right[2], c_right[3]];
-            next_err[x] = [n_left[0], n_left[1], n_left[2], n_left[3]];
-            next_err[x + 1] = [n_mid[0], n_mid[1], n_mid[2], n_mid[3]];
-            next_err[x + 2] = [n_right[0], n_right[1], n_right[2], n_right[3]];
+            right_err = e * w7;
+            let flush = n_prev + e * w3;
+            cur_err[x] = [flush[0], flush[1], flush[2], flush[3]];
+            n_prev = n_cur + e * w5;
+            n_cur = e * w1;
         }
-        std::mem::swap(&mut cur_err, &mut next_err);
+        cur_err[width] = [n_prev[0], n_prev[1], n_prev[2], n_prev[3]];
+        cur_err[width + 1] = [n_cur[0], n_cur[1], n_cur[2], n_cur[3]];
     }
 }

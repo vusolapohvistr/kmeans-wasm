@@ -67,6 +67,11 @@ jobs:
       - name: Check wasm test build
         run: cargo check --locked --target wasm32-unknown-unknown --tests
 
+      - name: Clippy wasm32 and counters targets
+        run: |
+          cargo clippy --locked --target wasm32-unknown-unknown --lib --tests -- -D warnings
+          cargo clippy --locked --features counters --benches -- -D warnings
+
       # Playwright's Chromium is used rather than whatever Chrome the image
       # ships with, because the wasm tests need a chromedriver of the exact same
       # version and Playwright's builds are always published on Chrome for
@@ -79,6 +84,9 @@ jobs:
 
       - name: Build and validate npm package
         run: npm run package:check
+
+      - name: Test WebGPU backend
+        run: npm run test:gpu
 
       - name: Verify npm README benchmark table
         run: |

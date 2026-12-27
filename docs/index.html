@@ -5,20 +5,20 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta
       name="description"
-      content="Interactive RGB and RGBA color-quantization playground and benchmark for kmeans-wasm, e-means, and skmeans."
+      content="Interactive RGB, RGBA, OKLab, e-means, and WebGPU clustering playground and benchmark for kmeans-wasm."
     />
-    <title>kmeans-wasm · RGB, RGBA, and e-means playground</title>
+    <title>kmeans-wasm · Color quantization &amp; WebGPU playground</title>
     <link rel="stylesheet" href="./styles.css" />
   </head>
   <body>
     <main class="page">
       <header class="header">
-        <p class="eyebrow">kmeans-wasm · RGB and RGBA color quantization</p>
+        <p class="eyebrow">kmeans-wasm · RGB, RGBA, OKLab &amp; WebGPU</p>
         <h1>One image, four implementations.</h1>
         <p class="intro">
           Drop any image below (or test on NASA Blue Marble) to quantize colors locally in WebAssembly
-          with <code>kmeans_rgb</code>, <code>kmeans_rgba</code>, fixed-pass <code>emeans_rgb</code>,
-          and pure-JS <code>skmeans</code>.
+          with <code>kmeans_rgb</code> / <code>kmeans_oklab</code>, <code>kmeans_rgba</code>,
+          fixed-pass <code>emeans_rgb</code> / <code>emeans_oklab</code>, and pure-JS <code>skmeans</code>.
         </p>
         <a class="github-link" href="https://github.com/vusolapohvistr/kmeans-wasm" rel="noreferrer">GitHub ↗</a>
       </header>
@@ -44,6 +44,17 @@
               <option value="64">64</option>
             </select>
           </label>
+          <label class="control">
+            <span>Color space</span>
+            <select id="color-space-select">
+              <option value="srgb" selected>sRGB</option>
+              <option value="oklab">OKLab</option>
+            </select>
+          </label>
+          <label class="control">
+            <span>Seed</span>
+            <input id="seed-input" type="number" step="1" value="305419896" aria-label="Random seed" />
+          </label>
           <label class="control checkbox">
             <input id="dither-toggle" type="checkbox" />
             <span>Floyd–Steinberg dither</span>
@@ -57,16 +68,16 @@
             <figcaption>Original</figcaption>
           </figure>
           <figure class="image-card">
-            <canvas id="rgb-canvas" aria-label="Image clustered with kmeans_rgb"></canvas>
-            <figcaption><code>kmeans_rgb</code> · <span id="rgb-time">—</span></figcaption>
+            <canvas id="rgb-canvas" aria-label="Image clustered with kmeans_rgb or kmeans_oklab"></canvas>
+            <figcaption><code id="rgb-label">kmeans_rgb</code> · <span id="rgb-time">—</span></figcaption>
           </figure>
           <figure class="image-card">
             <canvas id="rgba-canvas" aria-label="Image clustered with kmeans_rgba"></canvas>
             <figcaption><code>kmeans_rgba</code> · <span id="rgba-time">—</span></figcaption>
           </figure>
           <figure class="image-card">
-            <canvas id="emeans-canvas" aria-label="Image clustered with emeans_rgb"></canvas>
-            <figcaption><code>emeans_rgb</code> · <span id="emeans-time">—</span></figcaption>
+            <canvas id="emeans-canvas" aria-label="Image clustered with emeans_rgb or emeans_oklab"></canvas>
+            <figcaption><code id="emeans-label">emeans_rgb</code> · <span id="emeans-time">—</span></figcaption>
           </figure>
           <figure class="image-card">
             <canvas id="skmeans-canvas" aria-label="Image clustered with skmeans"></canvas>
@@ -75,7 +86,11 @@
         </div>
 
         <div class="palette-bar" aria-label="Extracted palette">
-          <span class="palette-label">Palette <small>(click to copy hex)</small></span>
+          <div class="palette-header">
+            <span class="palette-label">Dominant palette <small>(sorted by coverage · click to copy hex)</small></span>
+            <button id="copy-css-btn" type="button">Copy CSS</button>
+          </div>
+          <div id="palette-distribution" class="palette-distribution" aria-hidden="true"></div>
           <div id="palette-swatches" class="palette-swatches"></div>
         </div>
 
@@ -87,12 +102,18 @@
                 <th scope="col">Method</th>
                 <th scope="col">Input</th>
                 <th scope="col">Time</th>
-                <th scope="col">vs <code>kmeans_rgb</code></th>
+                <th scope="col">vs baseline</th>
               </tr>
             </thead>
             <tbody id="timing-rows">
               <tr class="pending">
                 <td><code>kmeans_rgb</code></td>
+                <td>3 × <code>u8</code></td>
+                <td>—</td>
+                <td>—</td>
+              </tr>
+              <tr class="pending">
+                <td><code>apply_palette</code></td>
                 <td>3 × <code>u8</code></td>
                 <td>—</td>
                 <td>—</td>
@@ -115,31 +136,55 @@
                 <td>—</td>
                 <td>—</td>
               </tr>
-              <tr class="pending">
-                <td><code>apply_palette</code></td>
-                <td>3 × <code>u8</code></td>
-                <td>—</td>
-                <td>—</td>
-              </tr>
             </tbody>
           </table>
           <p class="timing-note" id="timing-note">
             Clustering, median of three runs after one warm-up, identical initialization.
-            <code>kmeans_rgba</code> measures four components per pixel, so it also pays for the
-            alpha channel even though JPEGs are fully opaque. <code>emeans_rgb</code> uses five
-            passes instead of an iteration cap. <code>apply_palette</code> (or
-            <code>apply_palette_dithered</code>) is the mapping step on top of clustering.
+            Toggling Floyd–Steinberg dithering remaps the cached palettes immediately without
+            re-clustering. <code>kmeans_rgba</code> measures four components per pixel.
+            <code>emeans</code> uses five passes instead of an iteration cap.
           </p>
         </div>
 
         <div class="details">
           <span><strong>Source</strong><span id="source-size">—</span></span>
           <span><strong>Palette</strong> <span id="palette-count">16 colors</span></span>
+          <span><strong>RGB MSE</strong> <span id="mse-value">—</span></span>
           <span><strong>Iterations</strong> ≤ 30 or 5 passes</span>
           <span><strong>Mapping</strong> <span id="map-time">—</span></span>
           <span><strong>Processing</strong> local browser only</span>
         </div>
       </section>
+
+      <details class="gpu-section" id="gpu-section">
+        <summary>High-D Embeddings &amp; WebGPU Benchmark</summary>
+        <div class="gpu-body">
+          <p class="timing-note">
+            Benchmark flat <code>Float32Array</code> vectors (128 dimensions, 32 clusters) comparing
+            WASM <code>kmeans_f32</code>, <code>emeans_f32</code>, spherical <code>kmeans_cosine_f32</code>,
+            and opt-in WebGPU <code>kmeans_f32_gpu</code> (falls back automatically when WebGPU is unavailable).
+          </p>
+          <div class="controls">
+            <label class="control">
+              <span>Vectors</span>
+              <select id="gpu-count">
+                <option value="2048">2,048</option>
+                <option value="8192" selected>8,192</option>
+                <option value="16384">16,384</option>
+              </select>
+            </label>
+            <label class="control">
+              <span>Metric</span>
+              <select id="gpu-metric">
+                <option value="euclidean" selected>Euclidean</option>
+                <option value="cosine">Cosine</option>
+              </select>
+            </label>
+            <button id="gpu-bench-btn" type="button">Run benchmark</button>
+          </div>
+          <pre id="gpu-bench-output" class="gpu-output">Click "Run benchmark" to measure in your browser.</pre>
+        </div>
+      </details>
 
       <footer>
         <span>Image: <a href="./assets/ATTRIBUTION.md">NASA / Apollo 17, public domain</a> · <a href="./vendor/SKMEANS-ATTRIBUTION.md">skmeans MIT</a></span>

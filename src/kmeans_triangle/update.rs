@@ -59,22 +59,15 @@ pub(super) fn move_centers(
     dimensions: usize,
     k: usize,
     centroid_distance_to_previous_position: &mut [f64],
-) -> f64 {
+) -> (f64, bool) {
     let mut total_squared_distance_moved = 0.0;
+    let mut any_changed = false;
     for j in 0..k {
         let centroid_offset = j * dimensions;
         let points_count = centroid_points_counts[j];
 
         // An empty cluster has no mean to move to, so dividing by its zero count
-        // produces a NaN centroid, and NaN saturates to 0 in the packed output, so
-        // the caller receives a spurious black palette entry.
-        //
-        // Seeds are distinct values, so while k is at or below the number of
-        // distinct values this cannot happen: every centroid sits on an input
-        // point, that point is at distance zero, and no other centroid is, so it
-        // always keeps its cluster. An empty cluster is only reachable when k
-        // exceeds the number of distinct values, which is forced rather than
-        // unlucky. Recording no movement keeps the bounds finite.
+        // produces a NaN centroid, and NaN saturates to 0 in the packed output.
         if points_count == 0.0 {
             centroid_distance_to_previous_position[j] = 0.0;
             continue;
@@ -85,6 +78,9 @@ pub(super) fn move_centers(
             let index = centroid_offset + part;
             let previous_position = centroids[index];
             let moved = centroid_points_sum[index] / points_count;
+            if moved != previous_position {
+                any_changed = true;
+            }
             centroids[index] = moved;
             let difference = previous_position - moved;
             squared_distance_moved += difference * difference;
@@ -92,5 +88,5 @@ pub(super) fn move_centers(
         centroid_distance_to_previous_position[j] = squared_distance_moved.sqrt();
         total_squared_distance_moved += squared_distance_moved;
     }
-    total_squared_distance_moved
+    (total_squared_distance_moved, any_changed)
 }

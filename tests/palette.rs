@@ -318,3 +318,50 @@ fn dithered_mapping_produces_palette_colours_and_diffuses_gradients() {
         assert!(px == [0, 0, 0, 0] || px == [255, 255, 255, 255]);
     }
 }
+
+#[test]
+fn large_rgb_palette_over_255_entries_matches_reference() {
+    // Exercises the generic PaletteMap & non-compact dither cache (> 255 entries).
+    let palette = palette_of(260, 3);
+    let pixels = pixels_of(64, 3, 16);
+    let got = apply_palette(&pixels, &palette, 3).unwrap();
+    assert_eq!(got, reference(&pixels, &palette, 3));
+    let dithered = apply_palette_dithered(&pixels, 8, 8, &palette, 3).unwrap();
+    assert_eq!(dithered.len(), 64 * 4);
+    assert!(dithered.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+}
+
+#[test]
+fn rgb_packed_map_handles_high_distinct_ratio_and_1px() {
+    // 1x1 RGB and RGBA dithering.
+    let p3 = [10u8, 20, 30, 200, 210, 220];
+    assert_eq!(
+        apply_palette_dithered(&[11, 21, 31], 1, 1, &p3, 3).unwrap(),
+        vec![10, 20, 30, 255]
+    );
+    // Large compressible buffer (> 1024 px, < 50% distinct) hits RgbPacked map.
+    let pixels = pixels_of(2048, 3, 512);
+    assert_eq!(
+        apply_palette(&pixels, &p3, 3).unwrap(),
+        reference(&pixels, &p3, 3)
+    );
+    // Large > 50% distinct buffer hits 4-wide miss-queue fallback.
+    let uncol = pixels_of(2048, 3, 2000);
+    assert_eq!(
+        apply_palette(&uncol, &p3, 3).unwrap(),
+        reference(&uncol, &p3, 3)
+    );
+}
+
+#[test]
+fn rgba_fallback_4_wide_miss_queue_matches_reference() {
+    let palette = palette_of(12, 4);
+    let pixels = pixels_of(2051, 4, 2051);
+    assert_eq!(
+        apply_palette(&pixels, &palette, 4).unwrap(),
+        reference(&pixels, &palette, 4)
+    );
+    let idxs = apply_palette_indices(&pixels, &palette, 4).unwrap();
+    assert_eq!(idxs.len(), 2051);
+    assert!(idxs.iter().all(|&i| (i as usize) < 12));
+}
