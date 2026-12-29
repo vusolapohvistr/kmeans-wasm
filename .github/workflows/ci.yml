@@ -90,8 +90,9 @@ jobs:
 
       - name: Verify npm README benchmark table
         run: |
-          grep -q "Reference RGB results" pkg/README.md
-          grep -q "Reference general vector-space results" pkg/README.md
+          grep -q "Benchmarks at a glance" pkg/README.md
+          grep -q "Reference RGB results" docs/BENCHMARKS.md
+          grep -q "Reference general vector-space results" docs/BENCHMARKS.md
 
       - name: Build GitHub Pages bundle
         run: npm run pages:build

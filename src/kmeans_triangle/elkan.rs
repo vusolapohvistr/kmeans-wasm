@@ -5,10 +5,65 @@
 //! Every actual distance evaluation and tie-break matches `get_distance_squared`
 //! and strict `<` lowest-index order bit-for-bit.
 
-use fearless_simd::{Simd, SimdBase, f32x4};
+use fearless_simd::{Simd, SimdBase, SimdFloat, f32x4, f64x2};
 
 use super::update::move_centers;
-use super::util::{distances_2x_f64, distances_4x_f64, get_distance_squared};
+use super::util::{distances_2x_f64, distances_2x4_f64, distances_4x_f64, get_distance_squared};
+
+#[inline(always)]
+fn add_weighted_f64<S: Simd>(simd: S, dst: &mut [f64], src: &[f64], w: f64) {
+    let wv = f64x2::<S>::splat(simd, w);
+    let (dc, dr) = dst.as_chunks_mut::<2>();
+    let (sc, sr) = src.as_chunks::<2>();
+    for (dd, ss) in dc.iter_mut().zip(sc) {
+        let r = f64x2::<S>::from_slice(simd, dd.as_slice())
+            + wv * f64x2::<S>::from_slice(simd, ss.as_slice());
+        dd[0] = r[0];
+        dd[1] = r[1];
+    }
+    for (d, &s) in dr.iter_mut().zip(sr) {
+        *d += w * s;
+    }
+}
+
+#[inline(always)]
+fn move_weighted_f64<S: Simd>(
+    simd: S,
+    sums: &mut [f64],
+    old_c: usize,
+    new_c: usize,
+    src: &[f64],
+    w: f64,
+) {
+    let d = src.len();
+    let po = old_c * d;
+    let co = new_c * d;
+    let (old_dst, new_dst) = if old_c < new_c {
+        let (left, right) = sums.split_at_mut(co);
+        (&mut left[po..po + d], &mut right[..d])
+    } else {
+        let (left, right) = sums.split_at_mut(po);
+        (&mut right[..d], &mut left[co..co + d])
+    };
+    let wv = f64x2::<S>::splat(simd, w);
+    let (oc, or) = old_dst.as_chunks_mut::<2>();
+    let (nc, nr) = new_dst.as_chunks_mut::<2>();
+    let (sc, sr) = src.as_chunks::<2>();
+    for ((oo, nn), ss) in oc.iter_mut().zip(nc.iter_mut()).zip(sc) {
+        let val = wv * f64x2::<S>::from_slice(simd, ss.as_slice());
+        let o = f64x2::<S>::from_slice(simd, oo.as_slice()) - val;
+        let n = f64x2::<S>::from_slice(simd, nn.as_slice()) + val;
+        oo[0] = o[0];
+        oo[1] = o[1];
+        nn[0] = n[0];
+        nn[1] = n[1];
+    }
+    for ((o, n), &s) in or.iter_mut().zip(nr.iter_mut()).zip(sr) {
+        let val = w * s;
+        *o -= val;
+        *n += val;
+    }
+}
 
 #[derive(Clone, Copy)]
 struct PointHot {
@@ -88,8 +143,72 @@ pub(super) fn run_elkan<S: Simd>(
     let mut counts = vec![0.0f64; k];
     let mut sums = vec![0.0f64; k * d];
 
-    // Exact initialization populating per-centroid lower bounds via distances_4x_f64.
-    for (i, hot) in hots.iter_mut().enumerate() {
+    // Exact initialization populating per-centroid lower bounds via 2×4 blocked scans.
+    let mut i = 0usize;
+    while i + 2 <= point_count {
+        let p0 = &points[i * d..(i + 1) * d];
+        let p1 = &points[(i + 1) * d..(i + 2) * d];
+        let (lb0, lb1) = lb_tilde[i * k..(i + 2) * k].split_at_mut(k);
+        let mut min_d2 = [f64::INFINITY; 2];
+        let mut min_idx = [0usize; 2];
+        let mut c = 0usize;
+        while c + 4 <= k {
+            let d2s = distances_2x4_f64(
+                simd,
+                p0,
+                p1,
+                centroids,
+                d,
+                [c * d, (c + 1) * d, (c + 2) * d, (c + 3) * d],
+            );
+            let r0_01 = f64x2::<S>::from_slice(simd, &[d2s[0][0], d2s[0][1]]).sqrt();
+            let r0_23 = f64x2::<S>::from_slice(simd, &[d2s[0][2], d2s[0][3]]).sqrt();
+            let r1_01 = f64x2::<S>::from_slice(simd, &[d2s[1][0], d2s[1][1]]).sqrt();
+            let r1_23 = f64x2::<S>::from_slice(simd, &[d2s[1][2], d2s[1][3]]).sqrt();
+            let roots0 = [r0_01[0], r0_01[1], r0_23[0], r0_23[1]];
+            let roots1 = [r1_01[0], r1_01[1], r1_23[0], r1_23[1]];
+            for m in 0..4 {
+                lb0[c + m] = store_lb(roots0[m], 0.0);
+                if d2s[0][m] < min_d2[0] {
+                    min_d2[0] = d2s[0][m];
+                    min_idx[0] = c + m;
+                }
+                lb1[c + m] = store_lb(roots1[m], 0.0);
+                if d2s[1][m] < min_d2[1] {
+                    min_d2[1] = d2s[1][m];
+                    min_idx[1] = c + m;
+                }
+            }
+            c += 4;
+        }
+        while c < k {
+            let d2_0 = get_distance_squared(simd, p0, centroids, d, c * d);
+            lb0[c] = store_lb(d2_0.sqrt(), 0.0);
+            if d2_0 < min_d2[0] {
+                min_d2[0] = d2_0;
+                min_idx[0] = c;
+            }
+            let d2_1 = get_distance_squared(simd, p1, centroids, d, c * d);
+            lb1[c] = store_lb(d2_1.sqrt(), 0.0);
+            if d2_1 < min_d2[1] {
+                min_d2[1] = d2_1;
+                min_idx[1] = c;
+            }
+            c += 1;
+        }
+        for r in 0..2 {
+            let idx_pt = i + r;
+            let mc = min_idx[r];
+            hots[idx_pt].centroid = mc as u32;
+            hots[idx_pt].upper_tilde = store_upper(min_d2[r].sqrt(), 0.0);
+            let w = weights.map_or(1.0, |all| all[idx_pt]);
+            counts[mc] += w;
+            let so = mc * d;
+            add_weighted_f64(simd, &mut sums[so..so + d], if r == 0 { p0 } else { p1 }, w);
+        }
+        i += 2;
+    }
+    if i < point_count {
         let p = &points[i * d..(i + 1) * d];
         let lb_row = &mut lb_tilde[i * k..(i + 1) * k];
         let mut min_d2 = f64::INFINITY;
@@ -103,8 +222,11 @@ pub(super) fn run_elkan<S: Simd>(
                 d,
                 [c * d, (c + 1) * d, (c + 2) * d, (c + 3) * d],
             );
+            let r01 = f64x2::<S>::from_slice(simd, &[d2s[0], d2s[1]]).sqrt();
+            let r23 = f64x2::<S>::from_slice(simd, &[d2s[2], d2s[3]]).sqrt();
+            let roots = [r01[0], r01[1], r23[0], r23[1]];
             for m in 0..4 {
-                lb_row[c + m] = store_lb(d2s[m].sqrt(), 0.0);
+                lb_row[c + m] = store_lb(roots[m], 0.0);
                 if d2s[m] < min_d2 {
                     min_d2 = d2s[m];
                     min_idx = c + m;
@@ -121,14 +243,12 @@ pub(super) fn run_elkan<S: Simd>(
             }
             c += 1;
         }
-        hot.centroid = min_idx as u32;
-        hot.upper_tilde = store_upper(min_d2.sqrt(), 0.0);
+        hots[i].centroid = min_idx as u32;
+        hots[i].upper_tilde = store_upper(min_d2.sqrt(), 0.0);
         let w = weights.map_or(1.0, |all| all[i]);
         counts[min_idx] += w;
         let so = min_idx * d;
-        for part in 0..d {
-            sums[so + part] += w * p[part];
-        }
+        add_weighted_f64(simd, &mut sums[so..so + d], p, w);
     }
 
     let mut moves = vec![0.0f64; k];
@@ -240,10 +360,13 @@ pub(super) fn run_elkan<S: Simd>(
                 while idx + 4 <= cand.len() {
                     let cs = [cand[idx], cand[idx + 1], cand[idx + 2], cand[idx + 3]];
                     let d2s = distances_4x_f64(simd, p, centroids, d, cs.map(|c| c * d));
+                    let r01 = f64x2::<S>::from_slice(simd, &[d2s[0], d2s[1]]).sqrt();
+                    let r23 = f64x2::<S>::from_slice(simd, &[d2s[2], d2s[3]]).sqrt();
+                    let roots = [r01[0], r01[1], r23[0], r23[1]];
                     for m in 0..4 {
                         let c = cs[m];
                         let d2 = d2s[m];
-                        lb_row[c] = store_lb(d2.sqrt(), drift[c]);
+                        lb_row[c] = store_lb(roots[m], drift[c]);
                         if d2 < min_d2 || (d2 == min_d2 && c < min_idx) {
                             min_d2 = d2;
                             min_idx = c;
@@ -278,16 +401,10 @@ pub(super) fn run_elkan<S: Simd>(
                 if min_idx != old_c {
                     hot.centroid = min_idx as u32;
                     hot.upper_tilde = store_upper(min_d2.sqrt(), drift[min_idx]);
-                    let prev_off = old_c * d;
-                    let curr_off = min_idx * d;
                     let w = weights.map_or(1.0, |all| all[i]);
                     counts[old_c] -= w;
                     counts[min_idx] += w;
-                    for part in 0..d {
-                        let val = w * p[part];
-                        sums[prev_off + part] -= val;
-                        sums[curr_off + part] += val;
-                    }
+                    move_weighted_f64(simd, &mut sums, old_c, min_idx, p, w);
                 }
             }
         }

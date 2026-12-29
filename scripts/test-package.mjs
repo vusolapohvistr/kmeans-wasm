@@ -331,4 +331,110 @@ assert.throws(() => pkg.tensor("nope", [1, 1]), (err) => err instanceof TypeErro
 assert.throws(() => embT.sliceChannels(0), (err) => err instanceof RangeError);
 assert.throws(() => t64.cluster(2, { metric: "cosine" }), (err) => err instanceof TypeError);
 
+// 12. Flagship upgrades: k-means++, initialCentroids, silhouette, autoCluster, streaming update, OKLab dither
+const clusterData = new Float32Array([
+  0, 0, 0.1, 0, 0, 0.1, 0.1, 0.1,
+  30, 0, 30.1, 0, 30, 0.1, 30.1, 0.1,
+  0, 30, 0.1, 30, 0, 30.1, 0.1, 30.1,
+]);
+const ct = pkg.tensor(clusterData, [12, 2]);
+const ppSeeds = ct.initCentroids(3, { seed: 42 });
+assert.deepEqual(ppSeeds.shape, [3, 2]);
+assert.equal(ppSeeds.dtype, "f32");
+assert.deepEqual(pkg.kmeans_pp_f32(clusterData, 2, 3, 42), ppSeeds.data);
+const pp64 = pkg.tensor(Float64Array.from(clusterData), [12, 2]).initCentroids(3, { seed: 42 });
+assert.deepEqual(pp64.shape, [3, 2]);
+assert.equal(pp64.dtype, "f64");
+
+const warmM = ct.cluster(3, { init: "kmeans++", seed: 42 });
+assert.ok(warmM.inertia() < 1.0);
+const explicitM = ct.cluster(3, { initialCentroids: ppSeeds });
+assert.deepEqual(explicitM.idxs, warmM.idxs);
+const sil = ct.silhouette(warmM.idxs, { maxSamples: 0 });
+assert.ok(sil > 0.99);
+assert.ok(Math.abs(pkg.silhouette_f64(Float64Array.from(clusterData), warmM.idxs, 2, 0, null) - sil) < 1e-6);
+
+const autoSil = ct.autoCluster({ kMin: 2, kMax: 5, criterion: "silhouette", init: "kmeans++", seed: 42 });
+assert.equal(autoSil.bestK, 3);
+assert.equal(autoSil.scores.length, 4);
+const autoElbow = ct.autoCluster({ kMin: 2, kMax: 5, criterion: "elbow", init: "kmeans++", seed: 42 });
+assert.equal(autoElbow.bestK, 3);
+
+// Streaming mini-batch update()
+const streamed = warmM.update(new Float32Array([1, 0, 31, 0, 1, 30]), { alpha: 0.5 });
+assert.equal(streamed.it, warmM.it + 1);
+assert.equal(streamed.counts.length, 3);
+assert.equal(streamed.idxs.length, 3);
+assert.ok(Number.isFinite(streamed.inertia()));
+const stepDirect = pkg.emeans_step_f32(clusterData, ppSeeds.data, new Float64Array([1, 1, 1]), 2, 0.25);
+assert.equal(stepDirect.centroids.length, 6);
+
+// Perceptual OKLab Floyd-Steinberg dithering via WASM and Tensor.map
+const okDither = pkg.apply_palette_dithered_oklab(clamped.slice(0, 18), 3, 2, rgbaPalette.slice(0, 9), 3);
+assert.equal(okDither.length, 24);
+const qOklabDither = rgbT.map(okModel.centroids, { colorSpace: "oklab", dither: true });
+assert.deepEqual(qOklabDither.shape, [2, 3, 4]);
+
+// Validation guards on new helpers
+assert.throws(() => ct.initCentroids(3, { method: "bad" }), (err) => err instanceof RangeError);
+assert.throws(() => ct.cluster(3, { init: "bad" }), (err) => err instanceof RangeError);
+assert.throws(() => ct.autoCluster({ kMin: 1, kMax: 3 }), (err) => err instanceof RangeError);
+assert.throws(() => ct.autoCluster({ criterion: "bad" }), (err) => err instanceof RangeError);
+assert.throws(() => cosModel.update(new Float32Array([1, 0, 0])), (err) => err instanceof TypeError);
+
+// 13. Optimal 1D mono-tensor clustering (Monge DP)
+const monoData = new Float64Array([0, 0.1, 0.2, 10, 10.1, 10.2, 50, 50.1, 50.2]);
+const optRes = pkg.kmeans_1d_optimal(monoData, 3);
+assert.equal(optRes.k, 3);
+assert.equal(optRes.dimensions, 1);
+assert.equal(optRes.centroids.length, 3);
+const monoT = pkg.tensor(monoData, [9, 1]);
+const optModel = monoT.cluster(3, { optimal: true });
+assert.deepEqual(optModel.centroids.shape, [3, 1]);
+assert.ok(optModel.inertia() < 0.1);
+assert.throws(() => ct.cluster(3, { optimal: true }), (err) => err instanceof RangeError);
+
+// 14. Higher-order ND Pythagorean-subspace HamerlyOperator & composable Tensor.operator()
+const rawOp = new pkg.HamerlyOperator(Float64Array.from(clusterData), 2, 2);
+assert.equal(rawOp.rows, 12);
+assert.equal(rawOp.dims, 2);
+assert.equal(rawOp.rank, 2);
+const clusterData64 = Float64Array.from(clusterData);
+const rawOpRes = rawOp.apply(3, 20, 0, 42, Float64Array.from(ppSeeds.data));
+assert.equal(rawOpRes.centroids.length, 6);
+assert.deepEqual(rawOp.assign(rawOpRes.centroids), rawOpRes.idxs);
+const rawInertia = rawOp.inertia(rawOpRes.centroids);
+assert.ok(rawInertia < 1.0);
+assert.ok(Math.abs(rawInertia - pkg.inertia_f64(clusterData64, rawOpRes.centroids, rawOpRes.idxs, 2)) < 1e-10);
+const rawForgyRes = rawOp.apply(3, 20, 0, 42, null);
+assert.equal(rawForgyRes.centroids.length, 6);
+assert.ok(Number.isFinite(rawOp.inertia(rawForgyRes.centroids)));
+rawOp.free();
+
+const tOp = ct.operator({ rank: 2 });
+assert.equal(tOp.rows, 12);
+assert.equal(tOp.rank, 2);
+const opModel = tOp.apply(3, { init: "kmeans++", seed: 42 });
+assert.deepEqual(opModel.centroids.shape, [3, 2]);
+assert.ok(tOp.inertia(opModel.centroids) < 1.0);
+assert.deepEqual(tOp.assign(opModel.centroids), opModel.idxs);
+const opAuto = tOp.autoCluster({ kMin: 2, kMax: 5, criterion: "elbow", init: "kmeans++", seed: 42 });
+assert.equal(opAuto.bestK, 3);
+tOp.dispose();
+// High-D subspace projection check (D=32, rank=4)
+const hiD = new Float64Array(24 * 32);
+for (let i = 0; i < 24; i += 1) {
+  const c = i % 3;
+  hiD[i * 32 + c] = 25 * (c + 1);
+  hiD[i * 32 + 3] = (i % 8) * 0.1;
+}
+const hiOp = pkg.tensor(hiD, [24, 32]).operator({ rank: 4 });
+assert.equal(hiOp.rank, 4);
+const hiRes = hiOp.apply(3, { init: "kmeans++", seed: 7 });
+assert.deepEqual(hiOp.assign(hiRes.centroids), hiRes.idxs);
+assert.ok(Math.abs(hiOp.inertia(hiRes.centroids) - hiRes.inertia()) < 1e-10);
+hiOp.dispose();
+assert.throws(() => tOp.apply(3), (err) => err instanceof Error);
+assert.throws(() => rgbT.operator(), (err) => err instanceof TypeError);
+
 console.log("package smoke tests passed");

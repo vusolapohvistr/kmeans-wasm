@@ -14,8 +14,10 @@ if (!manifest.name || !manifest.version || !manifest.main || !manifest.types) {
 }
 
 const VALUE_EXPORTS = [
+  "HamerlyOperator",
   "apply_palette",
   "apply_palette_dithered",
+  "apply_palette_dithered_oklab",
   "apply_palette_indices",
   "apply_palette_oklab",
   "assign_f32",
@@ -27,19 +29,26 @@ const VALUE_EXPORTS = [
   "emeans_oklab",
   "emeans_rgb",
   "emeans_rgba",
+  "emeans_step_f32",
   "inertia_f32",
   "inertia_f64",
   "kmeans",
+  "kmeans_1d_optimal",
   "kmeans_cosine_f32",
   "kmeans_f32",
   "kmeans_f64",
   "kmeans_oklab",
+  "kmeans_pp_f32",
+  "kmeans_pp_f64",
   "kmeans_rgb",
   "kmeans_rgba",
+  "silhouette_f32",
+  "silhouette_f64",
 ];
 
 const TYPE_EXPORTS = [
   "ByteBuffer",
+  "IEmeansStepResultF32",
   "IFlatKmeansResultF32",
   "IFlatKmeansResultF64",
   "IKmeansResult",
@@ -57,11 +66,46 @@ export interface ITensorClusterOptions {
   algorithm?: "kmeans" | "emeans";
   metric?: "euclidean" | "cosine";
   colorSpace?: "srgb" | "oklab";
+  optimal?: boolean;
+  init?: "forgy" | "kmeans++";
+  initialCentroids?: Tensor | Float32Array | Float64Array | null;
   maxIter?: number;
   convergenceThreshold?: number | null;
   epochs?: number | null;
   batchSize?: number | null;
   seed?: number | null;
+}
+
+export interface ITensorInitCentroidsOptions {
+  method?: "kmeans++";
+  seed?: number | null;
+}
+
+export interface ITensorSilhouetteOptions {
+  maxSamples?: number | null;
+  seed?: number | null;
+}
+
+export interface ITensorUpdateOptions {
+  alpha?: number;
+}
+
+export interface IAutoClusterOptions extends ITensorClusterOptions {
+  kMin?: number;
+  kMax?: number;
+  criterion?: "silhouette" | "elbow";
+  maxSamples?: number | null;
+}
+
+export interface IAutoClusterScore {
+  k: number;
+  score: number;
+}
+
+export interface IAutoClusterResult {
+  bestK: number;
+  model: ITensorClusterResult;
+  scores: IAutoClusterScore[];
 }
 
 export interface ITensorMapOptions {
@@ -74,9 +118,26 @@ export interface ITensorClusterResult {
   it: number | null;
   centroids: Tensor;
   idxs: Uint32Array | null;
+  counts?: Float64Array;
   assign(x: Tensor): Uint32Array;
   inertia(x?: Tensor): number;
+  update?(batch: Tensor | Float32Array, options?: ITensorUpdateOptions): ITensorClusterResult;
   map(x: Tensor, options?: ITensorMapOptions): Tensor;
+}
+
+export interface ITensorOperatorOptions {
+  rank?: number | null;
+}
+
+export interface ITensorOperator {
+  readonly rows: number;
+  readonly dims: number;
+  readonly rank: number;
+  apply(k: number, options?: ITensorClusterOptions): ITensorClusterResult;
+  assign(centroids: Tensor | Float32Array | Float64Array): Uint32Array;
+  inertia(centroids: Tensor | Float32Array | Float64Array): number;
+  autoCluster(options?: IAutoClusterOptions): IAutoClusterResult;
+  dispose(): void;
 }
 
 export interface Tensor {
@@ -90,6 +151,10 @@ export interface Tensor {
   normalize(): Tensor;
   assign(centroids: Tensor | TensorData): Uint32Array;
   inertia(centroids: Tensor | TensorData, idxs?: Uint32Array): number;
+  initCentroids(k: number, options?: ITensorInitCentroidsOptions): Tensor;
+  silhouette(idxs: Uint32Array, options?: ITensorSilhouetteOptions): number;
+  autoCluster(options?: IAutoClusterOptions): IAutoClusterResult;
+  operator(options?: ITensorOperatorOptions): ITensorOperator;
   map(palette: Tensor | ByteBuffer, options?: ITensorMapOptions): Tensor;
   toImageData(): ImageData;
   cluster(k: number, options?: ITensorClusterOptions): ITensorClusterResult;

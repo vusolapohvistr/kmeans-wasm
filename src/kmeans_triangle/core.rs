@@ -130,6 +130,32 @@ pub fn hamerly_kmeans_weighted<S: Simd>(
     };
     let k = k.min(centroids.len() / dimensions.max(1)).max(1);
 
+    if dimensions == 1
+        && point_count >= 16
+        && let Some((iterations, assigned)) = crate::mono::kmeans_1d_lloyd_f64(
+            points,
+            &mut centroids,
+            weights,
+            max_iter,
+            convergence_threshold,
+            false,
+        )
+    {
+        return HamerlyKmeansResult {
+            centroids,
+            dimensions,
+            iterations,
+            point_states: assigned
+                .into_iter()
+                .map(|c| PointState {
+                    lower_bound: 0.0,
+                    upper_bound: 0.0,
+                    centroid: c,
+                })
+                .collect(),
+        };
+    }
+
     if k >= 16 && dimensions >= 16 && point_count.saturating_mul(k) <= 4_000_000 {
         let (iterations, assigned) = super::elkan::run_elkan(
             simd,

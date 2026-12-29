@@ -26,7 +26,7 @@ pub struct Optional<'a> {
 
 /// Returns `(r as u32, move_r, move_r2)` where `r` is the cluster that moved
 /// most and `r_another` is the second largest move, or `None` for `k < 2`.
-pub(super) fn top_two_moves(
+pub(crate) fn top_two_moves(
     centroid_distance_to_previous_position: &[f64],
 ) -> Option<(u32, f64, f64)> {
     if centroid_distance_to_previous_position.len() < 2 {
@@ -52,7 +52,7 @@ pub(super) fn top_two_moves(
     ))
 }
 
-pub(super) fn move_centers(
+pub(crate) fn move_centers(
     centroids: &mut [f64],
     centroid_points_sum: &[f64],
     centroid_points_counts: &[f64],

@@ -617,6 +617,21 @@ fn map_dispatch<T: Copy + Default>(
     if pixel_count == 0 {
         return Vec::new();
     }
+    if components == 3 && pixel_count >= 1024 && palette.len() / 3 <= 256 {
+        let mut grid = crate::rgb_grid::RgbPaletteGrid::new(palette);
+        let mut out = vec![T::default(); pixel_count];
+        let mut prev_key = key_of_fixed::<3>(&pixels[..3]) ^ 1;
+        let mut prev_val = emit(0);
+        for (pixel, slot) in pixels.as_chunks::<3>().0.iter().zip(out.iter_mut()) {
+            let key = key_of_fixed::<3>(pixel);
+            if key != prev_key {
+                prev_key = key;
+                prev_val = emit(grid.lookup(pixel[0], pixel[1], pixel[2]));
+            }
+            *slot = prev_val;
+        }
+        return out;
+    }
     let map = PaletteMap::build(pixels, components, palette);
     let mut out = vec![T::default(); pixel_count];
     match (map, components) {
@@ -717,7 +732,7 @@ pub(crate) fn map_to_rgba_oklab(pixels: &[u8], palette: &[u8], components: usize
     out.into_flattened()
 }
 
-/// Maps packed pixels onto a palette with Floyd–Steinberg error diffusion.
+/// Maps packed pixels onto a palette with Floyd–Steinberg error diffusion in sRGB space.
 pub(crate) fn map_to_rgba_dithered(
     pixels: &[u8],
     width: usize,
@@ -731,14 +746,19 @@ pub(crate) fn map_to_rgba_dithered(
 
     let palette_rgba = palette_to_rgba(palette, components);
     let palette_f32: Vec<[f32; 4]> = palette_rgba.iter().map(|e| e.map(f32::from)).collect();
-    let lut = PaletteLut::new(palette, components);
     let mut output = vec![0u8; width * height * 4];
 
     dispatch!(Level::baseline(), simd => {
-        if components == 4 {
-            dither_fixed::<4, _>(simd, pixels, width, height, &lut, &palette_rgba, &palette_f32, &mut output);
+        if components == 3 && palette_rgba.len() <= 256 {
+            let mut grid = crate::rgb_grid::RgbPaletteGrid::new(palette);
+            dither_rgb_grid(simd, pixels, width, height, &mut grid, &palette_rgba, &palette_f32, &mut output);
         } else {
-            dither_fixed::<3, _>(simd, pixels, width, height, &lut, &palette_rgba, &palette_f32, &mut output);
+            let lut = PaletteLut::new(palette, components);
+            if components == 4 {
+                dither_fixed::<4, false, _>(simd, pixels, width, height, &lut, &palette_rgba, &palette_f32, &mut output);
+            } else {
+                dither_fixed::<3, false, _>(simd, pixels, width, height, &lut, &palette_rgba, &palette_f32, &mut output);
+            }
         }
     });
 
@@ -746,7 +766,91 @@ pub(crate) fn map_to_rgba_dithered(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn dither_fixed<const C: usize, S: Simd>(
+fn dither_rgb_grid<S: Simd>(
+    simd: S,
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    grid: &mut crate::rgb_grid::RgbPaletteGrid,
+    palette_rgba: &[[u8; 4]],
+    palette_f32: &[[f32; 4]],
+    output: &mut [u8],
+) {
+    let mut cur_err = vec![[0.0f32; 4]; width + 2];
+    let out_rows = output.as_chunks_mut::<4>().0;
+    let in_rows = pixels.as_chunks::<3>().0;
+
+    let zero = f32x4::<S>::splat(simd, 0.0);
+    let w7 = f32x4::<S>::splat(simd, 7.0 / 16.0);
+    let w3 = f32x4::<S>::splat(simd, 3.0 / 16.0);
+    let w5 = f32x4::<S>::splat(simd, 5.0 / 16.0);
+    let w1 = f32x4::<S>::splat(simd, 1.0 / 16.0);
+
+    for y in 0..height {
+        let mut right_err = zero;
+        let mut n_prev = zero;
+        let mut n_cur = zero;
+        let row_start = y * width;
+        for x in 0..width {
+            let px = &in_rows[row_start + x];
+            let err = f32x4::<S>::from_slice(simd, &cur_err[x + 1]) + right_err;
+            let t0 = (f32::from(px[0]) + err[0]).clamp(0.0, 255.0);
+            let t1 = (f32::from(px[1]) + err[1]).clamp(0.0, 255.0);
+            let t2 = (f32::from(px[2]) + err[2]).clamp(0.0, 255.0);
+            let r0 = t0.round_ties_even() as u8;
+            let r1 = t1.round_ties_even() as u8;
+            let r2 = t2.round_ties_even() as u8;
+            let entry = grid.lookup(r0, r1, r2);
+            out_rows[row_start + x] = palette_rgba[entry];
+            let e = f32x4::<S>::from_slice(simd, &[t0, t1, t2, 255.0])
+                - f32x4::<S>::from_slice(simd, &palette_f32[entry]);
+            right_err = e * w7;
+            let flush = n_prev + e * w3;
+            cur_err[x] = [flush[0], flush[1], flush[2], flush[3]];
+            n_prev = n_cur + e * w5;
+            n_cur = e * w1;
+        }
+        cur_err[width] = [n_prev[0], n_prev[1], n_prev[2], n_prev[3]];
+        cur_err[width + 1] = [n_cur[0], n_cur[1], n_cur[2], n_cur[3]];
+    }
+}
+
+/// Maps packed pixels onto a palette with perceptual OKLab nearest-color matching
+/// and Floyd–Steinberg error diffusion.
+pub(crate) fn map_to_rgba_dithered_oklab(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    palette: &[u8],
+    components: usize,
+) -> Vec<u8> {
+    if width == 0 || height == 0 || pixels.is_empty() {
+        return Vec::new();
+    }
+
+    let palette_rgba = palette_to_rgba(palette, components);
+    let palette_f32: Vec<[f32; 4]> = palette_rgba.iter().map(|e| e.map(f32::from)).collect();
+    let mut palette_lab = Vec::with_capacity(palette_rgba.len() * 3);
+    for entry in &palette_rgba {
+        let [l, a, b] = srgb_u8_to_oklab(entry[0], entry[1], entry[2]);
+        palette_lab.extend_from_slice(&[l as f32, a as f32, b as f32]);
+    }
+    let lut = PaletteLut::from_f32(&palette_lab, 3);
+    let mut output = vec![0u8; width * height * 4];
+
+    dispatch!(Level::baseline(), simd => {
+        if components == 4 {
+            dither_fixed::<4, true, _>(simd, pixels, width, height, &lut, &palette_rgba, &palette_f32, &mut output);
+        } else {
+            dither_fixed::<3, true, _>(simd, pixels, width, height, &lut, &palette_rgba, &palette_f32, &mut output);
+        }
+    });
+
+    output
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dither_fixed<const C: usize, const OKLAB: bool, S: Simd>(
     simd: S,
     pixels: &[u8],
     width: usize,
@@ -757,7 +861,7 @@ fn dither_fixed<const C: usize, S: Simd>(
     output: &mut [u8],
 ) {
     let mut cur_err = vec![[0.0f32; 4]; width + 2];
-    let compact_cache = C == 3 && palette_rgba.len() <= 255;
+    let compact_cache = (C == 3 || OKLAB) && palette_rgba.len() <= 255;
     let mut cache_u32 = if compact_cache {
         vec![0u32; 4096]
     } else {
@@ -778,6 +882,30 @@ fn dither_fixed<const C: usize, S: Simd>(
     let w3 = f32x4::<S>::splat(simd, 3.0 / 16.0);
     let w5 = f32x4::<S>::splat(simd, 5.0 / 16.0);
     let w1 = f32x4::<S>::splat(simd, 1.0 / 16.0);
+
+    let resolve_entry = |simd: S, r: [f32; 4], prev: &mut usize, prev2: &mut usize| -> usize {
+        if OKLAB {
+            let [l, a, b] = srgb_u8_to_oklab(r[0] as u8, r[1] as u8, r[2] as u8);
+            let lab = [l as f32, a as f32, b as f32];
+            if lut.voronoi_hit::<3>(&lab, *prev) {
+                *prev
+            } else if *prev2 != *prev && lut.voronoi_hit::<3>(&lab, *prev2) {
+                *prev2
+            } else {
+                lut.nearest::<3, S>(simd, &lab)
+            }
+        } else {
+            let mut pt = [0.0f32; C];
+            pt.copy_from_slice(&r[..C]);
+            if lut.voronoi_hit::<C>(&pt, *prev) {
+                *prev
+            } else if *prev2 != *prev && lut.voronoi_hit::<C>(&pt, *prev2) {
+                *prev2
+            } else {
+                lut.nearest::<C, S>(simd, &pt)
+            }
+        }
+    };
 
     for y in 0..height {
         let mut right_err = zero;
@@ -803,7 +931,7 @@ fn dither_fixed<const C: usize, S: Simd>(
                 t2.round_ties_even(),
                 if C == 4 { t3.round_ties_even() } else { 0.0 },
             ];
-            let qkey = if C == 4 {
+            let qkey = if C == 4 && !OKLAB {
                 u32::from_be_bytes([r[0] as u8, r[1] as u8, r[2] as u8, r[3] as u8])
             } else {
                 (u32::from(r[0] as u8) << 16) | (u32::from(r[1] as u8) << 8) | u32::from(r[2] as u8)
@@ -815,15 +943,7 @@ fn dither_fixed<const C: usize, S: Simd>(
                 if cached != 0 && (cached & 0x00ff_ffff) == qkey {
                     ((cached >> 24) - 1) as usize
                 } else {
-                    let mut pt = [0.0f32; C];
-                    pt.copy_from_slice(&r[..C]);
-                    let resolved = if lut.voronoi_hit::<C>(&pt, prev_entry) {
-                        prev_entry
-                    } else if prev2_entry != prev_entry && lut.voronoi_hit::<C>(&pt, prev2_entry) {
-                        prev2_entry
-                    } else {
-                        lut.nearest::<C, S>(simd, &pt)
-                    };
+                    let resolved = resolve_entry(simd, r, &mut prev_entry, &mut prev2_entry);
                     cache_u32[slot_idx] = ((resolved as u32 + 1) << 24) | qkey;
                     resolved
                 }
@@ -832,15 +952,7 @@ fn dither_fixed<const C: usize, S: Simd>(
                 if cached.1 != 0 && cached.0 == qkey {
                     (cached.1 - 1) as usize
                 } else {
-                    let mut pt = [0.0f32; C];
-                    pt.copy_from_slice(&r[..C]);
-                    let resolved = if lut.voronoi_hit::<C>(&pt, prev_entry) {
-                        prev_entry
-                    } else if prev2_entry != prev_entry && lut.voronoi_hit::<C>(&pt, prev2_entry) {
-                        prev2_entry
-                    } else {
-                        lut.nearest::<C, S>(simd, &pt)
-                    };
+                    let resolved = resolve_entry(simd, r, &mut prev_entry, &mut prev2_entry);
                     cache_pair[slot_idx] = (qkey, resolved as u32 + 1);
                     resolved
                 }

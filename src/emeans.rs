@@ -96,6 +96,59 @@ impl EmeansResult {
     }
 }
 
+/// Performs a single pure-functional online/streaming EMA mini-batch update on `f32` vectors.
+///
+/// Assigns every row in `data` to its nearest centroid, decays `counts` by `1 - alpha`,
+/// folds in the batch mean for touched clusters, and returns `(updated_centroids, updated_counts, idxs)`.
+pub fn emeans_step_f32(
+    data: &[f32],
+    centroids: &[f32],
+    counts: &[f64],
+    dimensions: usize,
+    alpha: f64,
+) -> (Vec<f32>, Vec<f64>, Vec<u32>) {
+    let n = data.len().checked_div(dimensions).unwrap_or(0);
+    let k = centroids.len().checked_div(dimensions).unwrap_or(0);
+    if n == 0 || k == 0 || dimensions == 0 {
+        return (centroids.to_vec(), counts.to_vec(), Vec::new());
+    }
+    let idxs = crate::tensor::assign_f32(data, centroids, dimensions);
+    let mut batch_counts = vec![0.0f64; k];
+    let mut batch_sums = vec![0.0f64; k * dimensions];
+    for (row, &cluster) in data.chunks_exact(dimensions).zip(&idxs) {
+        let c = cluster as usize;
+        batch_counts[c] += 1.0;
+        let off = c * dimensions;
+        for (dst, &src) in batch_sums[off..off + dimensions].iter_mut().zip(row) {
+            *dst += f64::from(src);
+        }
+    }
+    let mut updated_centroids = centroids.to_vec();
+    let mut updated_counts = counts.to_vec();
+    let decay = 1.0 - alpha;
+    for c in 0..k {
+        let old_mass = updated_counts[c] * decay;
+        let bc = batch_counts[c];
+        if bc <= 0.0 {
+            updated_counts[c] = old_mass;
+            continue;
+        }
+        let new_mass = old_mass + alpha * bc;
+        updated_counts[c] = new_mass;
+        if new_mass <= 0.0 {
+            continue;
+        }
+        let move_frac = alpha * bc / new_mass;
+        let off = c * dimensions;
+        for j in 0..dimensions {
+            let cur = f64::from(updated_centroids[off + j]);
+            let mean = batch_sums[off + j] / bc;
+            updated_centroids[off + j] = (cur + move_frac * (mean - cur)) as f32;
+        }
+    }
+    (updated_centroids, updated_counts, idxs)
+}
+
 /// Runs e-means once at the strongest SIMD level this build supports.
 pub fn emeans_dispatched(
     k: usize,

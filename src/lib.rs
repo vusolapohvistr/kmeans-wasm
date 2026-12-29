@@ -1,7 +1,12 @@
+pub(crate) mod dual_gram;
 pub mod emeans;
+pub mod hamerly_op;
 pub mod kmeans_triangle;
+pub mod mono;
 pub mod oklab;
 pub mod packed_histogram;
+pub(crate) mod quant_dot;
+pub(crate) mod rgb_grid;
 pub mod tensor;
 #[cfg(feature = "counters")]
 pub mod work;
@@ -213,6 +218,58 @@ fn run_packed(
             validate_slice_len(slice_name, slice.len(), components)?;
             if slice.is_empty() {
                 return Ok(Vec::new());
+            }
+            if components == RGB_COMPONENTS && space == ColorSpace::Srgb {
+                let cap = if slice.len() / 3 >= 1024 {
+                    (slice.len() / 3) * 3 / 4
+                } else {
+                    usize::MAX
+                };
+                if let Some(found) = packed_histogram::collapse_with_cap(slice, 3, cap) {
+                    if found.distinct > 2048
+                        && let Some((centroids, _)) = rgb_grid::kmeans_rgb_collapsed(
+                            &found.points,
+                            &found.weights,
+                            k,
+                            max_iter,
+                            threshold,
+                            seed,
+                        )
+                    {
+                        return Ok(tensor::decode_u8(&centroids, space));
+                    }
+                    let result = kmeans_triangle::hamerly_kmeans_dispatched_weighted(
+                        k,
+                        max_iter,
+                        threshold,
+                        &found.points,
+                        3,
+                        kmeans_triangle::Optional {
+                            weights: Some(&found.weights),
+                            seed,
+                            ..Default::default()
+                        },
+                    );
+                    return Ok(tensor::decode_u8(&result.centroids, space));
+                }
+                if let Some((centroids, _)) =
+                    rgb_grid::kmeans_rgb_raw(slice, k, max_iter, threshold, seed)
+                {
+                    return Ok(tensor::decode_u8(&centroids, space));
+                }
+                let points: Vec<f64> = slice.iter().copied().map(f64::from).collect();
+                let result = kmeans_triangle::hamerly_kmeans_dispatched_weighted(
+                    k,
+                    max_iter,
+                    threshold,
+                    &points,
+                    3,
+                    kmeans_triangle::Optional {
+                        seed,
+                        ..Default::default()
+                    },
+                );
+                return Ok(tensor::decode_u8(&result.centroids, space));
             }
             let (points, weights) = tensor::collapse_u8(slice, components, space);
             let result = kmeans_triangle::hamerly_kmeans_dispatched_weighted(
@@ -622,6 +679,111 @@ pub fn kmeans(
 }
 
 #[wasm_bindgen(skip_typescript)]
+pub struct HamerlyOperator {
+    inner: hamerly_op::HamerlyOperator,
+}
+
+#[wasm_bindgen]
+impl HamerlyOperator {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        data: &[f64],
+        dimensions: usize,
+        subspace_rank: Option<usize>,
+    ) -> Result<HamerlyOperator, JsValue> {
+        validate_flat_buffer_shape(data.len(), dimensions)?;
+        validate_finite(data)?;
+        if subspace_rank == Some(0) {
+            return Err(range_error(
+                "Error: subspace_rank must be greater than or equal to 1.",
+            ));
+        }
+        Ok(Self {
+            inner: hamerly_op::HamerlyOperator::build(data, dimensions, subspace_rank),
+        })
+    }
+
+    pub fn apply(
+        &self,
+        k: usize,
+        max_iter: usize,
+        convergence_threshold: Option<f64>,
+        seed: Option<u32>,
+        initial_centroids: Option<Vec<f64>>,
+    ) -> Result<Object, JsValue> {
+        let threshold = convergence_threshold.unwrap_or(0.0);
+        validate_kmeans_common(k, max_iter, threshold)?;
+        if let Some(ref init) = initial_centroids {
+            if init.len() != k * self.inner.dimensions() {
+                return Err(range_error(
+                    "Error: initial_centroids length must equal k * dimensions.",
+                ));
+            }
+            validate_finite(init)?;
+        }
+        let res = self
+            .inner
+            .apply(k, max_iter, threshold, seed, initial_centroids.as_deref());
+        let centroids_js: JsValue = Float64Array::from(res.centroids.as_slice()).into();
+        build_flat_result(
+            k,
+            res.iterations,
+            res.dimensions,
+            &centroids_js,
+            &res.assignments,
+        )
+    }
+
+    pub fn assign(&self, centroids: &[f64]) -> Result<Vec<u32>, JsValue> {
+        let dims = self.inner.dimensions();
+        if dims == 0 || centroids.is_empty() || !centroids.len().is_multiple_of(dims) {
+            return Err(range_error(
+                "Error: centroids length must be a non-zero multiple of dimensions.",
+            ));
+        }
+        validate_finite(centroids)?;
+        Ok(self.inner.assign(centroids))
+    }
+
+    pub fn inertia(&self, centroids: &[f64]) -> Result<f64, JsValue> {
+        let dims = self.inner.dimensions();
+        if dims == 0 || centroids.is_empty() || !centroids.len().is_multiple_of(dims) {
+            return Err(range_error(
+                "Error: centroids length must be a non-zero multiple of dimensions.",
+            ));
+        }
+        validate_finite(centroids)?;
+        Ok(self.inner.inertia(centroids))
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn rows(&self) -> usize {
+        self.inner.point_count()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn dims(&self) -> usize {
+        self.inner.dimensions()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn rank(&self) -> usize {
+        self.inner.subspace_rank()
+    }
+}
+
+#[wasm_bindgen(skip_typescript)]
+pub fn kmeans_1d_optimal(data: &[f64], k: usize) -> Result<Object, JsValue> {
+    if k < 1 {
+        return Err(range_error("Error: k must be greater than or equal to 1."));
+    }
+    validate_finite(data)?;
+    let (centroids, idxs) = mono::kmeans_1d_optimal(data, k);
+    let centroids_js: JsValue = Float64Array::from(centroids.as_slice()).into();
+    build_flat_result(k, usize::from(!data.is_empty()), 1, &centroids_js, &idxs)
+}
+
+#[wasm_bindgen(skip_typescript)]
 pub fn kmeans_f64(
     data: &[f64],
     dimensions: usize,
@@ -629,11 +791,20 @@ pub fn kmeans_f64(
     max_iter: usize,
     convergence_threshold: Option<f64>,
     seed: Option<u32>,
+    initial_centroids: Option<Vec<f64>>,
 ) -> Result<Object, JsValue> {
     let threshold = convergence_threshold.unwrap_or(0.0);
     validate_kmeans_common(k, max_iter, threshold)?;
     validate_flat_buffer_shape(data.len(), dimensions)?;
     validate_finite(data)?;
+    if let Some(ref init) = initial_centroids {
+        if init.len() != k * dimensions {
+            return Err(range_error(
+                "Error: initial_centroids length must equal k * dimensions.",
+            ));
+        }
+        validate_finite(init)?;
+    }
     let result = kmeans_triangle::hamerly_kmeans_dispatched_weighted(
         k,
         max_iter,
@@ -641,6 +812,7 @@ pub fn kmeans_f64(
         data,
         dimensions,
         kmeans_triangle::Optional {
+            initial_centroids: initial_centroids.as_deref(),
             seed,
             ..Default::default()
         },
@@ -663,15 +835,36 @@ pub fn kmeans_f32(
     max_iter: usize,
     convergence_threshold: Option<f64>,
     seed: Option<u32>,
+    initial_centroids: Option<Vec<f32>>,
 ) -> Result<Object, JsValue> {
     let threshold = convergence_threshold.unwrap_or(0.0);
     validate_kmeans_common(k, max_iter, threshold)?;
     validate_flat_buffer_shape(data.len(), dimensions)?;
     let use_f32 = tensor::validate_and_classify_f32(data)
         .ok_or_else(|| range_error("Error: Data points must contain only finite numbers."))?;
-    if use_f32 {
-        let result =
-            kmeans_triangle::kmeans_f32_dispatched(data, dimensions, k, max_iter, threshold, seed);
+    let init_f32_safe = match initial_centroids {
+        Some(ref init) => {
+            if init.len() != k * dimensions {
+                return Err(range_error(
+                    "Error: initial_centroids length must equal k * dimensions.",
+                ));
+            }
+            tensor::validate_and_classify_f32(init).ok_or_else(|| {
+                range_error("Error: Data points must contain only finite numbers.")
+            })?
+        }
+        None => true,
+    };
+    if use_f32 && init_f32_safe {
+        let result = kmeans_triangle::kmeans_f32_dispatched_with_init(
+            data,
+            dimensions,
+            k,
+            max_iter,
+            threshold,
+            seed,
+            initial_centroids.as_deref(),
+        );
         let centroids_js: JsValue = Float32Array::from(result.centroids.as_slice()).into();
         build_flat_result(
             k,
@@ -682,6 +875,9 @@ pub fn kmeans_f32(
         )
     } else {
         let points: Vec<f64> = data.iter().map(|&v| f64::from(v)).collect();
+        let init_f64: Option<Vec<f64>> = initial_centroids
+            .as_deref()
+            .map(|init| init.iter().map(|&v| f64::from(v)).collect());
         let result = kmeans_triangle::hamerly_kmeans_dispatched_weighted(
             k,
             max_iter,
@@ -689,6 +885,7 @@ pub fn kmeans_f32(
             &points,
             dimensions,
             kmeans_triangle::Optional {
+                initial_centroids: init_f64.as_deref(),
                 seed,
                 ..Default::default()
             },
@@ -883,6 +1080,7 @@ pub fn kmeans_cosine_f32(
     max_iter: usize,
     convergence_threshold: Option<f64>,
     seed: Option<u32>,
+    initial_centroids: Option<Vec<f32>>,
 ) -> Result<Object, JsValue> {
     let threshold = convergence_threshold.unwrap_or(0.0);
     validate_kmeans_common(k, max_iter, threshold)?;
@@ -890,8 +1088,27 @@ pub fn kmeans_cosine_f32(
     validate_finite(data)?;
     let mut norm_data = data.to_vec();
     tensor::l2_normalize_rows(&mut norm_data, dimensions);
-    let result = kmeans_triangle::kmeans_f32_dispatched(
-        &norm_data, dimensions, k, max_iter, threshold, seed,
+    let norm_init = match initial_centroids {
+        Some(mut init) => {
+            if init.len() != k * dimensions {
+                return Err(range_error(
+                    "Error: initial_centroids length must equal k * dimensions.",
+                ));
+            }
+            validate_finite(&init)?;
+            tensor::l2_normalize_rows(&mut init, dimensions);
+            Some(init)
+        }
+        None => None,
+    };
+    let result = kmeans_triangle::kmeans_f32_dispatched_with_init(
+        &norm_data,
+        dimensions,
+        k,
+        max_iter,
+        threshold,
+        seed,
+        norm_init.as_deref(),
     );
     let mut norm_centroids = result.centroids;
     tensor::l2_normalize_rows(&mut norm_centroids, dimensions);
@@ -902,6 +1119,147 @@ pub fn kmeans_cosine_f32(
     };
     let centroids_js: JsValue = Float32Array::from(norm_centroids.as_slice()).into();
     build_flat_result(k, result.iterations, dimensions, &centroids_js, &idxs)
+}
+
+#[wasm_bindgen(skip_typescript)]
+pub fn apply_palette_dithered_oklab(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    palette: &[u8],
+    components: usize,
+) -> Result<Vec<u8>, JsValue> {
+    validate_palette_inputs(pixels.len(), palette.len(), components)?;
+    let expected = width
+        .checked_mul(height)
+        .and_then(|c| c.checked_mul(components));
+    if expected != Some(pixels.len()) {
+        return Err(range_error(
+            "Error: pixels length must equal width * height * components.",
+        ));
+    }
+    Ok(packed_histogram::map_to_rgba_dithered_oklab(
+        pixels, width, height, palette, components,
+    ))
+}
+
+#[wasm_bindgen(skip_typescript)]
+pub fn kmeans_pp_f32(
+    data: &[f32],
+    dimensions: usize,
+    k: usize,
+    seed: Option<u32>,
+) -> Result<Vec<f32>, JsValue> {
+    if k < 1 {
+        return Err(range_error("Error: k must be greater than or equal to 1."));
+    }
+    validate_flat_buffer_shape(data.len(), dimensions)?;
+    validate_finite(data)?;
+    Ok(tensor::kmeans_pp_f32(data, dimensions, k, seed))
+}
+
+#[wasm_bindgen(skip_typescript)]
+pub fn kmeans_pp_f64(
+    data: &[f64],
+    dimensions: usize,
+    k: usize,
+    seed: Option<u32>,
+) -> Result<Vec<f64>, JsValue> {
+    if k < 1 {
+        return Err(range_error("Error: k must be greater than or equal to 1."));
+    }
+    validate_flat_buffer_shape(data.len(), dimensions)?;
+    validate_finite(data)?;
+    Ok(tensor::kmeans_pp_f64(data, dimensions, k, seed))
+}
+
+#[wasm_bindgen(skip_typescript)]
+pub fn silhouette_f32(
+    data: &[f32],
+    idxs: &[u32],
+    dimensions: usize,
+    max_samples: Option<usize>,
+    seed: Option<u32>,
+) -> Result<f64, JsValue> {
+    validate_flat_buffer_shape(data.len(), dimensions)?;
+    validate_finite(data)?;
+    if idxs.len() != data.len() / dimensions {
+        return Err(range_error(
+            "Error: idxs length must match the number of data points.",
+        ));
+    }
+    Ok(tensor::silhouette(
+        data,
+        idxs,
+        dimensions,
+        max_samples.unwrap_or(1024),
+        seed,
+    ))
+}
+
+#[wasm_bindgen(skip_typescript)]
+pub fn silhouette_f64(
+    data: &[f64],
+    idxs: &[u32],
+    dimensions: usize,
+    max_samples: Option<usize>,
+    seed: Option<u32>,
+) -> Result<f64, JsValue> {
+    validate_flat_buffer_shape(data.len(), dimensions)?;
+    validate_finite(data)?;
+    if idxs.len() != data.len() / dimensions {
+        return Err(range_error(
+            "Error: idxs length must match the number of data points.",
+        ));
+    }
+    Ok(tensor::silhouette(
+        data,
+        idxs,
+        dimensions,
+        max_samples.unwrap_or(1024),
+        seed,
+    ))
+}
+
+#[wasm_bindgen(skip_typescript)]
+pub fn emeans_step_f32(
+    data: &[f32],
+    centroids: &[f32],
+    counts: &[f64],
+    dimensions: usize,
+    alpha: f64,
+) -> Result<Object, JsValue> {
+    let (_n, k) = validate_data_and_centroids(data, centroids, dimensions)?;
+    validate_finite(data)?;
+    validate_finite(centroids)?;
+    if counts.len() != k {
+        return Err(range_error(
+            "Error: counts length must match the number of centroids.",
+        ));
+    }
+    if counts.iter().any(|&v| !v.is_finite() || v < 0.0) {
+        return Err(range_error(
+            "Error: counts must contain only non-negative finite numbers.",
+        ));
+    }
+    if !alpha.is_finite() || alpha <= 0.0 || alpha > 1.0 {
+        return Err(range_error("Error: alpha must be in (0, 1]."));
+    }
+    let (next_c, next_counts, idxs) =
+        emeans::emeans_step_f32(data, centroids, counts, dimensions, alpha);
+    let out = Object::new();
+    Reflect::set(
+        &out,
+        &"centroids".into(),
+        &Float32Array::from(next_c.as_slice()),
+    )?;
+    Reflect::set(
+        &out,
+        &"counts".into(),
+        &Float64Array::from(next_counts.as_slice()),
+    )?;
+    Reflect::set(&out, &"idxs".into(), &Uint32Array::from(idxs.as_slice()))?;
+    Ok(out)
 }
 
 #[wasm_bindgen(skip_typescript)]
@@ -987,12 +1345,23 @@ export interface IFlatKmeansResultF32 {
     idxs: Uint32Array;
 }
 
+export interface IEmeansStepResultF32 {
+    /** Updated flat row-major centroids (`k * dimensions` values) */
+    centroids: Float32Array;
+    /** Updated decayed cluster counts (`k` values) */
+    counts: Float64Array;
+    /** Assignment index for each point in the incoming batch */
+    idxs: Uint32Array;
+}
+
 export function kmeans(data: Array<Array<number>>, k: number, max_iter: number, convergence_threshold?: number | null, seed?: number | null): IKmeansResult;
-export function kmeans_f64(data: Float64Array, dimensions: number, k: number, max_iter: number, convergence_threshold?: number | null, seed?: number | null): IFlatKmeansResultF64;
-export function kmeans_f32(data: Float32Array, dimensions: number, k: number, max_iter: number, convergence_threshold?: number | null, seed?: number | null): IFlatKmeansResultF32;
+export function kmeans_f64(data: Float64Array, dimensions: number, k: number, max_iter: number, convergence_threshold?: number | null, seed?: number | null, initial_centroids?: Float64Array | null): IFlatKmeansResultF64;
+export function kmeans_1d_optimal(data: Float64Array, k: number): IFlatKmeansResultF64;
+export function kmeans_f32(data: Float32Array, dimensions: number, k: number, max_iter: number, convergence_threshold?: number | null, seed?: number | null, initial_centroids?: Float32Array | null): IFlatKmeansResultF32;
 export function emeans(data: Array<Array<number>>, k: number, epochs?: number | null, batch_size?: number | null, seed?: number | null): IKmeansResult;
 export function emeans_f64(data: Float64Array, dimensions: number, k: number, epochs?: number | null, batch_size?: number | null, seed?: number | null): IFlatKmeansResultF64;
 export function emeans_f32(data: Float32Array, dimensions: number, k: number, epochs?: number | null, batch_size?: number | null, seed?: number | null): IFlatKmeansResultF32;
+export function emeans_step_f32(data: Float32Array, centroids: Float32Array, counts: Float64Array, dimensions: number, alpha: number): IEmeansStepResultF32;
 export function kmeans_rgb(rgb_slice: ByteBuffer, k: number, max_iter: number, convergence_threshold?: number | null, seed?: number | null): Uint8Array;
 export function kmeans_rgba(rgba_slice: ByteBuffer, k: number, max_iter: number, convergence_threshold?: number | null, seed?: number | null): Uint8Array;
 export function emeans_rgb(rgb_slice: ByteBuffer, k: number, epochs?: number | null, batch_size?: number | null, seed?: number | null): Uint8Array;
@@ -1003,10 +1372,26 @@ export function apply_palette(pixels: ByteBuffer, palette: ByteBuffer, component
 export function apply_palette_oklab(pixels: ByteBuffer, palette: ByteBuffer, components: number): Uint8Array;
 export function apply_palette_indices(pixels: ByteBuffer, palette: ByteBuffer, components: number): Uint32Array;
 export function apply_palette_dithered(pixels: ByteBuffer, width: number, height: number, palette: ByteBuffer, components: number): Uint8Array;
+export function apply_palette_dithered_oklab(pixels: ByteBuffer, width: number, height: number, palette: ByteBuffer, components: number): Uint8Array;
 export function assign_f32(data: Float32Array, centroids: Float32Array, dimensions: number): Uint32Array;
 export function assign_f64(data: Float64Array, centroids: Float64Array, dimensions: number): Uint32Array;
 export function inertia_f32(data: Float32Array, centroids: Float32Array, idxs: Uint32Array, dimensions: number): number;
 export function inertia_f64(data: Float64Array, centroids: Float64Array, idxs: Uint32Array, dimensions: number): number;
-export function kmeans_cosine_f32(data: Float32Array, dimensions: number, k: number, max_iter: number, convergence_threshold?: number | null, seed?: number | null): IFlatKmeansResultF32;
+export function kmeans_pp_f32(data: Float32Array, dimensions: number, k: number, seed?: number | null): Float32Array;
+export function kmeans_pp_f64(data: Float64Array, dimensions: number, k: number, seed?: number | null): Float64Array;
+export function silhouette_f32(data: Float32Array, idxs: Uint32Array, dimensions: number, max_samples?: number | null, seed?: number | null): number;
+export function silhouette_f64(data: Float64Array, idxs: Uint32Array, dimensions: number, max_samples?: number | null, seed?: number | null): number;
+export function kmeans_cosine_f32(data: Float32Array, dimensions: number, k: number, max_iter: number, convergence_threshold?: number | null, seed?: number | null, initial_centroids?: Float32Array | null): IFlatKmeansResultF32;
 export function emeans_cosine_f32(data: Float32Array, dimensions: number, k: number, epochs?: number | null, batch_size?: number | null, seed?: number | null): IFlatKmeansResultF32;
+
+export class HamerlyOperator {
+    constructor(data: Float64Array, dimensions: number, subspace_rank?: number | null);
+    apply(k: number, max_iter: number, convergence_threshold?: number | null, seed?: number | null, initial_centroids?: Float64Array | null): IFlatKmeansResultF64;
+    assign(centroids: Float64Array): Uint32Array;
+    inertia(centroids: Float64Array): number;
+    free(): void;
+    readonly rows: number;
+    readonly dims: number;
+    readonly rank: number;
+}
 "#;

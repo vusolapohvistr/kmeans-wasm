@@ -210,7 +210,7 @@ pub fn get_distance_squared<S: Simd>(
 /// Evaluates squared distances from `point` to 4 centroids in parallel with
 /// independent `f64x2` accumulators while matching `get_distance_squared`
 /// bit-for-bit.
-#[inline]
+#[inline(never)]
 pub fn distances_4x_f64<S: Simd>(
     simd: S,
     point: &[f64],
@@ -306,6 +306,84 @@ pub fn distances_2x_f64<S: Simd>(
         let d1 = pv - c1[even];
         s0 += d0 * d0;
         s1 += d1 * d1;
+    }
+    [s0, s1]
+}
+
+/// Evaluates squared distances from 2 points to 4 centroids in parallel with
+/// 8 independent `f64x2` accumulators matching `get_distance_squared` bit-for-bit.
+#[inline(never)]
+pub fn distances_2x4_f64<S: Simd>(
+    simd: S,
+    p0: &[f64],
+    p1: &[f64],
+    centroids: &[f64],
+    dimensions: usize,
+    offsets: [usize; 4],
+) -> [[f64; 4]; 2] {
+    #[cfg(feature = "counters")]
+    crate::work::count(&crate::work::DISTANCE_EVALUATIONS, 8);
+
+    let p0 = &p0[..dimensions];
+    let p1 = &p1[..dimensions];
+    let c0 = &centroids[offsets[0]..offsets[0] + dimensions];
+    let c1 = &centroids[offsets[1]..offsets[1] + dimensions];
+    let c2 = &centroids[offsets[2]..offsets[2] + dimensions];
+    let c3 = &centroids[offsets[3]..offsets[3] + dimensions];
+    let even = dimensions - (dimensions % 2);
+    let zero = f64x2::<S>::splat(simd, 0.0);
+    let (mut a00, mut a01, mut a02, mut a03) = (zero, zero, zero, zero);
+    let (mut a10, mut a11, mut a12, mut a13) = (zero, zero, zero, zero);
+
+    let mut part = 0;
+    while part < even {
+        let vp0 = f64x2::<S>::from_slice(simd, &p0[part..part + 2]);
+        let vp1 = f64x2::<S>::from_slice(simd, &p1[part..part + 2]);
+        let vc0 = f64x2::<S>::from_slice(simd, &c0[part..part + 2]);
+        let vc1 = f64x2::<S>::from_slice(simd, &c1[part..part + 2]);
+        let vc2 = f64x2::<S>::from_slice(simd, &c2[part..part + 2]);
+        let vc3 = f64x2::<S>::from_slice(simd, &c3[part..part + 2]);
+        let d00 = vp0 - vc0;
+        let d10 = vp1 - vc0;
+        let d01 = vp0 - vc1;
+        let d11 = vp1 - vc1;
+        let d02 = vp0 - vc2;
+        let d12 = vp1 - vc2;
+        let d03 = vp0 - vc3;
+        let d13 = vp1 - vc3;
+        a00 += d00 * d00;
+        a10 += d10 * d10;
+        a01 += d01 * d01;
+        a11 += d11 * d11;
+        a02 += d02 * d02;
+        a12 += d12 * d12;
+        a03 += d03 * d03;
+        a13 += d13 * d13;
+        part += 2;
+    }
+
+    let mut s0 = [
+        a00[0] + a00[1],
+        a01[0] + a01[1],
+        a02[0] + a02[1],
+        a03[0] + a03[1],
+    ];
+    let mut s1 = [
+        a10[0] + a10[1],
+        a11[0] + a11[1],
+        a12[0] + a12[1],
+        a13[0] + a13[1],
+    ];
+    if even < dimensions {
+        let pv0 = p0[even];
+        let pv1 = p1[even];
+        let cv = [c0[even], c1[even], c2[even], c3[even]];
+        for m in 0..4 {
+            let d0 = pv0 - cv[m];
+            let d1 = pv1 - cv[m];
+            s0[m] += d0 * d0;
+            s1[m] += d1 * d1;
+        }
     }
     [s0, s1]
 }

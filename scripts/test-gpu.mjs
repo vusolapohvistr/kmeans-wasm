@@ -298,6 +298,27 @@ try {
       return recount.every((v, i) => v === oneIterRes.counts[i]);
     })();
 
+    // 9b. Shifted cloud (1e5 + [-1..1]) verifies dotSafe = 0 cancellation-free fallback
+    const shiftedBase = makeData(256, 16, 555);
+    const shiftedPts = new Float32Array(shiftedBase.length);
+    for (let i = 0; i < shiftedBase.length; i += 1) shiftedPts[i] = 1e5 + shiftedBase[i];
+    const shiftedCpu = cpu.kmeans_f32(shiftedPts, 16, 4, 8, 0, 42);
+    const shiftedGpu = await gpu.kmeans_f32_gpu(shiftedPts, 16, 4, {
+      maxIter: 8,
+      convergenceThreshold: 0,
+      seed: 42,
+      fallbackToCpu: false,
+    });
+    const shiftedCpuIdxs = cpu.assign_f32(shiftedPts, shiftedCpu.centroids, 16);
+    const shiftedCpuMse = mseOf(shiftedPts, shiftedCpu.centroids, shiftedCpuIdxs, 256, 16);
+    const shiftedGpuMse = mseOf(shiftedPts, shiftedGpu.centroids, shiftedGpu.idxs, 256, 16);
+    const shiftedCheck = {
+      backend: shiftedGpu.backend,
+      allFinite: shiftedGpu.centroids.every(Number.isFinite) && Number.isFinite(shiftedGpu.inertia),
+      relDiff: shiftedCpuMse === 0 ? Math.abs(shiftedGpuMse) : Math.abs(shiftedGpuMse - shiftedCpuMse) / shiftedCpuMse,
+      countSum: shiftedGpu.counts.reduce((a, b) => a + b, 0),
+    };
+
     // 10. Benchmark sample (GPU vs WASM CPU)
     const benchmarks = [];
     for (const cfg of [{ n: 10_000, d: 128, k: 32, iters: 10 }]) {
@@ -365,6 +386,7 @@ try {
       earlyIters: earlyRes.it,
       oneIterInertiaMatches,
       oneIterCountsMatch,
+      shiftedCheck,
       benchmarks,
     };
   });
@@ -406,6 +428,13 @@ try {
   assert.ok(report.earlyIters < 50, `early convergence did not stop: ${report.earlyIters}`);
   assert.equal(report.oneIterInertiaMatches, true, "1-iter inertia did not match final centroids");
   assert.equal(report.oneIterCountsMatch, true, "1-iter counts did not match final idxs");
+  assert.equal(report.shiftedCheck.backend, "webgpu");
+  assert.equal(report.shiftedCheck.allFinite, true, "shifted cloud produced non-finite values");
+  assert.equal(report.shiftedCheck.countSum, 256);
+  assert.ok(
+    report.shiftedCheck.relDiff < 0.01,
+    `shifted cloud MSE diverged: relDiff=${report.shiftedCheck.relDiff}`,
+  );
 
   console.log("WebGPU tests passed:", JSON.stringify(report, null, 2));
 } finally {

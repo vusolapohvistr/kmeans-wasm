@@ -159,7 +159,9 @@ function prepareImage(image) {
 
 function mapPalettePixels(pixels, width, height, stride, palette, dithered, colorSpace) {
   if (dithered) {
-    return wasm.apply_palette_dithered(pixels, width, height, palette, stride);
+    return colorSpace === "oklab" && stride === RGB_STRIDE
+      ? wasm.apply_palette_dithered_oklab(pixels, width, height, palette, stride)
+      : wasm.apply_palette_dithered(pixels, width, height, palette, stride);
   }
   if (colorSpace === "oklab" && stride === RGB_STRIDE) {
     return wasm.apply_palette_oklab(pixels, palette, stride);
@@ -343,7 +345,9 @@ function remapCachedPalettes() {
   mseValue.textContent = mse.toFixed(1);
 
   const mapName = dithered
-    ? "apply_palette_dithered"
+    ? colorSpace === "oklab"
+      ? "apply_palette_dithered_oklab"
+      : "apply_palette_dithered"
     : colorSpace === "oklab"
       ? "apply_palette_oklab"
       : "apply_palette";
@@ -370,7 +374,9 @@ async function runComparison() {
   const rgbMethod = isOklab ? "kmeans_oklab" : "kmeans_rgb";
   const emeansMethod = isOklab ? "emeans_oklab" : "emeans_rgb";
   const mapMethod = dithered
-    ? "apply_palette_dithered"
+    ? isOklab
+      ? "apply_palette_dithered_oklab"
+      : "apply_palette_dithered"
     : isOklab
       ? "apply_palette_oklab"
       : "apply_palette";

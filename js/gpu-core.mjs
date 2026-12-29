@@ -25,9 +25,134 @@ struct Params {
   slices: u32,
   assignGridX: u32,
   metric: u32,
-  _p0: u32,
+  dotSafe: u32,
   _p1: u32,
 };`;
+
+const CENTROID_NORMS_WGSL = /* wgsl */ `${PARAMS_STRUCT_WGSL}
+@group(0) @binding(0) var<storage, read> centroids: array<f32>;
+@group(0) @binding(1) var<storage, read_write> cHalfNorm: array<f32>;
+@group(0) @binding(2) var<uniform> params: Params;
+var<workgroup> sReduce: array<f32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) local_id: vec3<u32>) {
+  let lid = local_id.x;
+  let c = wg_id.x;
+  let base = c * params.d;
+  var sqAcc: f32 = 0.0;
+  for (var dim: u32 = lid; dim < params.d; dim = dim + 64u) {
+    let v = centroids[base + dim];
+    sqAcc = fma(v, v, sqAcc);
+  }
+  sReduce[lid] = sqAcc;
+  workgroupBarrier();
+  for (var stride: u32 = 32u; stride > 0u; stride = stride >> 1u) {
+    if (lid < stride) { sReduce[lid] = sReduce[lid] + sReduce[lid + stride]; }
+    workgroupBarrier();
+  }
+  if (lid == 0u) { cHalfNorm[c] = 0.5 * sReduce[0]; }
+}`;
+
+const FUSED_STEP_WGSL = /* wgsl */ `${PARAMS_STRUCT_WGSL}
+@group(0) @binding(0) var<storage, read> points: array<f32>;
+@group(0) @binding(1) var<storage, read> centroids: array<f32>;
+@group(0) @binding(2) var<storage, read_write> partialSums: array<f32>;
+@group(0) @binding(3) var<storage, read_write> partialCounts: array<u32>;
+@group(0) @binding(4) var<uniform> params: Params;
+var<workgroup> xTile: array<f32, 2080>;
+var<workgroup> cTile: array<f32, 1024>;
+var<workgroup> cHalfNorm: array<f32, 32>;
+var<workgroup> sAssign: array<u32, 64>;
+var<workgroup> localCounts: array<atomic<u32>, 32>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) local_id: vec3<u32>) {
+  let lid = local_id.x;
+  let slice = wg_id.x;
+  let isCosine = params.metric == 1u;
+  let useDot = isCosine || (params.dotSafe == 1u);
+  let slicePts = (params.n + params.slices - 1u) / params.slices;
+  let pStart = min(slice * slicePts, params.n);
+  let pEnd = min(pStart + slicePts, params.n);
+  let sumBase = slice * params.k * params.d;
+  let cntBase = slice * params.k;
+
+  let cTotal = params.k * params.d;
+  for (var flat: u32 = lid; flat < cTotal; flat = flat + 64u) {
+    let tk = flat / params.d;
+    let td = flat - tk * params.d;
+    cTile[tk * 32u + td] = centroids[flat];
+  }
+  if (lid < 32u) { atomicStore(&localCounts[lid], 0u); }
+  workgroupBarrier();
+
+  if (lid < params.k) {
+    var ns: f32 = 0.0;
+    for (var td: u32 = 0u; td < params.d; td = td + 1u) {
+      let cv = cTile[lid * 32u + td];
+      ns = fma(cv, cv, ns);
+    }
+    cHalfNorm[lid] = 0.5 * ns;
+  }
+  var localSum: array<f32, 32>;
+  for (var tk: u32 = 0u; tk < 32u; tk = tk + 1u) { localSum[tk] = 0.0; }
+  workgroupBarrier();
+
+  for (var p0: u32 = pStart; p0 < pEnd; p0 = p0 + 64u) {
+    let chunkLen = min(64u, pEnd - p0);
+    let total = chunkLen * params.d;
+    for (var flat: u32 = lid; flat < total; flat = flat + 64u) {
+      let tp = flat / params.d;
+      let td = flat - tp * params.d;
+      xTile[td * 65u + tp] = points[(p0 + tp) * params.d + td];
+    }
+    workgroupBarrier();
+
+    if (lid < chunkLen) {
+      var bestIdx: u32 = 0u;
+      var bestScore: f32 = select(3.4028234663852886e+38, -3.4028234663852886e+38, isCosine);
+      for (var tk: u32 = 0u; tk < params.k; tk = tk + 1u) {
+        var acc: f32 = 0.0;
+        let cBase = tk * 32u;
+        for (var td: u32 = 0u; td < params.d; td = td + 1u) {
+          let xv = xTile[td * 65u + lid];
+          let cv = cTile[cBase + td];
+          if (useDot) {
+            acc = fma(xv, cv, acc);
+          } else {
+            let diff = xv - cv;
+            acc = fma(diff, diff, acc);
+          }
+        }
+        let score = select(select(acc, cHalfNorm[tk] - acc, useDot), acc, isCosine);
+        let better = select((score < bestScore), (score > bestScore), isCosine);
+        if (better) { bestScore = score; bestIdx = tk; }
+      }
+      sAssign[lid] = bestIdx;
+      atomicAdd(&localCounts[bestIdx], 1u);
+    }
+    workgroupBarrier();
+
+    if (lid < params.d) {
+      let rowBase = lid * 65u;
+      for (var i: u32 = 0u; i < chunkLen; i = i + 1u) {
+        let c = sAssign[i];
+        localSum[c] = localSum[c] + xTile[rowBase + i];
+      }
+    }
+    workgroupBarrier();
+  }
+
+  if (lid < params.d) {
+    for (var tk: u32 = 0u; tk < params.k; tk = tk + 1u) {
+      partialSums[sumBase + tk * params.d + lid] = localSum[tk];
+    }
+  }
+  if (lid < params.k) {
+    partialCounts[cntBase + lid] = atomicLoad(&localCounts[lid]);
+  }
+}`;
 
 const ASSIGN_TILED_WGSL = /* wgsl */ `${PARAMS_STRUCT_WGSL}
 @group(0) @binding(0) var<storage, read> points: array<f32>;
@@ -35,6 +160,7 @@ const ASSIGN_TILED_WGSL = /* wgsl */ `${PARAMS_STRUCT_WGSL}
 @group(0) @binding(2) var<storage, read_write> assignments: array<u32>;
 @group(0) @binding(3) var<storage, read_write> pointDists: array<f32>;
 @group(0) @binding(4) var<uniform> params: Params;
+@group(0) @binding(5) var<storage, read> cHalfNorm: array<f32>;
 var<workgroup> xTile: array<f32, 1024>;
 var<workgroup> cTile: array<f32, 512>;
 
@@ -44,6 +170,7 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) l
   let p0 = (wg_id.y * params.assignGridX + wg_id.x) * 64u;
   let p = p0 + lid;
   let isCosine = params.metric == 1u;
+  let useDot = isCosine || (params.dotSafe == 1u);
   var bestIdx: u32 = 0u;
   var bestScore: f32 = select(3.4028234663852886e+38, -3.4028234663852886e+38, isCosine);
 
@@ -75,11 +202,11 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) l
           let xv = xTile[td * 64u + lid];
           for (var tk: u32 = 0u; tk < kLen; tk = tk + 1u) {
             let cv = cTile[tk * 16u + td];
-            if (isCosine) {
-              acc[tk] = acc[tk] + xv * cv;
+            if (useDot) {
+              acc[tk] = fma(xv, cv, acc[tk]);
             } else {
               let diff = xv - cv;
-              acc[tk] = acc[tk] + diff * diff;
+              acc[tk] = fma(diff, diff, acc[tk]);
             }
           }
         }
@@ -88,8 +215,9 @@ fn main(@builtin(workgroup_id) wg_id: vec3<u32>, @builtin(local_invocation_id) l
     }
     if (p < params.n) {
       for (var tk: u32 = 0u; tk < kLen; tk = tk + 1u) {
-        let better = select(acc[tk] < bestScore, acc[tk] > bestScore, isCosine);
-        if (better) { bestScore = acc[tk]; bestIdx = k0 + tk; }
+        let score = select(select(acc[tk], cHalfNorm[k0 + tk] - acc[tk], useDot), acc[tk], isCosine);
+        let better = select((score < bestScore), (score > bestScore), isCosine);
+        if (better) { bestScore = score; bestIdx = k0 + tk; }
       }
     }
   }
@@ -343,6 +471,8 @@ function getPipelines(device) {
     });
   cached = {
     assign: make("kmeans_assign_tiled", ASSIGN_TILED_WGSL),
+    fusedStep: make("kmeans_fused_step", FUSED_STEP_WGSL),
+    centroidNorms: make("kmeans_centroid_norms", CENTROID_NORMS_WGSL),
     reduce: make("kmeans_reduce_partial", REDUCE_PARTIAL_WGSL),
     finalize: make("kmeans_finalize_centroids", FINALIZE_CENTROIDS_WGSL),
     normalize: make("kmeans_normalize_centroids", NORMALIZE_CENTROIDS_WGSL),
@@ -370,6 +500,43 @@ function isAllFiniteF32(array) {
     if ((bits[i] & 0x7f800000) === 0x7f800000) return false;
   }
   return true;
+}
+
+function isDotSafeF32(data, dimensions) {
+  const pointCount = data.length / dimensions;
+  if (pointCount === 0 || dimensions === 0) return false;
+  const sampleCount = Math.min(pointCount, 1024);
+  const step = Math.max(1, Math.floor(pointCount / sampleCount));
+  const mean = new Float64Array(dimensions);
+  let sumNormSq = 0;
+  let maxNormSq = 0;
+  let seen = 0;
+  for (let i = 0; i < pointCount && seen < sampleCount; i += step) {
+    const base = i * dimensions;
+    let ns = 0;
+    for (let d = 0; d < dimensions; d += 1) {
+      const x = data[base + d];
+      ns += x * x;
+      mean[d] += x;
+    }
+    sumNormSq += ns;
+    if (ns > maxNormSq) maxNormSq = ns;
+    seen += 1;
+  }
+  if (!(maxNormSq >= 1e-30 && maxNormSq <= 1e30)) return false;
+  const inv = 1 / seen;
+  for (let d = 0; d < dimensions; d += 1) mean[d] *= inv;
+  let spreadSq = 0;
+  seen = 0;
+  for (let i = 0; i < pointCount && seen < sampleCount; i += step) {
+    const base = i * dimensions;
+    for (let d = 0; d < dimensions; d += 1) {
+      const diff = data[base + d] - mean[d];
+      spreadSq += diff * diff;
+    }
+    seen += 1;
+  }
+  return spreadSq > 0 && sumNormSq <= 16 * spreadSq;
 }
 
 function normalizeRowsF32(source, dimensions) {
@@ -564,6 +731,7 @@ async function runOnGpuWithPointsBuf({
   opts,
 }) {
   const isCosine = opts.metric === "cosine";
+  const useFused = dimensions <= 32 && k <= 32;
   const maxBufferLimit = getEffectiveBufferLimit(device);
   const maxWorkgroupsPerDim = Math.min(
     MAX_WORKGROUPS_PER_DIM,
@@ -574,7 +742,9 @@ async function runOnGpuWithPointsBuf({
   const clusterCountsBytes = Math.max(4, k * 4);
   const maxPartialBytes = Math.min(32 * 1024 * 1024, Math.floor(maxBufferLimit / 2));
   const maxSlicesByMem = Math.floor(maxPartialBytes / centroidsBytes);
-  const slices = Math.max(1, Math.min(64, Math.max(1, Math.ceil(pointCount / 512)), maxSlicesByMem));
+  const slices = useFused
+    ? Math.max(1, Math.min(128, Math.max(1, Math.ceil(pointCount / 256)), maxSlicesByMem))
+    : Math.max(1, Math.min(64, Math.max(1, Math.ceil(pointCount / 512)), maxSlicesByMem));
   const dimGridX = Math.max(1, Math.ceil(dimensions / 64));
   const numMovedWg = isCosine ? k : dimGridX * k;
   const [assignGridX, assignGridY] = make2dGrid(Math.max(1, Math.ceil(pointCount / 64)), maxWorkgroupsPerDim);
@@ -611,8 +781,24 @@ async function runOnGpuWithPointsBuf({
   try {
     const initCentroids =
       opts.initialCentroids ?? pickInitialCentroids(initDataForSeeds, dimensions, pointCount, k, opts.seed);
+    const dotSafe =
+      !isCosine && isDotSafeF32(initDataForSeeds, dimensions) && isDotSafeF32(initCentroids, dimensions);
     const centroidsBuf = buf(centroidsBytes, GPUBUFFER_STORAGE | GPUBUFFER_COPY_SRC | GPUBUFFER_COPY_DST);
     device.queue.writeBuffer(centroidsBuf, 0, initCentroids);
+    const cHalfNormBuf = buf(clusterCountsBytes, GPUBUFFER_STORAGE | GPUBUFFER_COPY_DST);
+    if (dotSafe) {
+      const initHalfNorms = new Float32Array(k);
+      for (let c = 0; c < k; c += 1) {
+        let ns = 0;
+        const base = c * dimensions;
+        for (let d = 0; d < dimensions; d += 1) {
+          const v = initCentroids[base + d];
+          ns += v * v;
+        }
+        initHalfNorms[c] = 0.5 * ns;
+      }
+      device.queue.writeBuffer(cHalfNormBuf, 0, initHalfNorms);
+    }
     const rawCentroidsBuf = buf(isCosine ? centroidsBytes : 4, GPUBUFFER_STORAGE);
     const assignBuf = buf(assignBytes, GPUBUFFER_STORAGE | GPUBUFFER_COPY_SRC);
     const pointDistsBuf = buf(assignBytes, GPUBUFFER_STORAGE);
@@ -622,7 +808,12 @@ async function runOnGpuWithPointsBuf({
     const wgMovedBuf = buf(Math.max(4, numMovedWg * 4), GPUBUFFER_STORAGE);
     const totalMovedBuf = buf(4, GPUBUFFER_STORAGE | GPUBUFFER_COPY_SRC);
     const totalInertiaBuf = buf(4, GPUBUFFER_STORAGE | GPUBUFFER_COPY_SRC);
-    const paramsBuf = uniform(new Uint32Array([pointCount, dimensions, k, slices, assignGridX, isCosine ? 1 : 0, 0, 0]));
+    const paramsBuf = uniform(
+      new Uint32Array([pointCount, dimensions, k, slices, assignGridX, isCosine ? 1 : 0, dotSafe ? 1 : 0, 0]),
+    );
+    const finalParamsBuf = dotSafe
+      ? uniform(new Uint32Array([pointCount, dimensions, k, slices, assignGridX, isCosine ? 1 : 0, 0, 0]))
+      : paramsBuf;
     const sumMovedParamsBuf = uniform(new Uint32Array([numMovedWg, 0, 0, 0]));
     const sumInertiaParamsBuf = uniform(new Uint32Array([pointCount, 0, 0, 0]));
     const centroidsReadBuf = buf(centroidsBytes, GPUBUFFER_COPY_DST | GPUBUFFER_MAP_READ);
@@ -630,7 +821,17 @@ async function runOnGpuWithPointsBuf({
     const inertiaReadBuf = buf(4, GPUBUFFER_COPY_DST | GPUBUFFER_MAP_READ);
     const movedReadBuf = opts.convergenceThreshold > 0 ? buf(4, GPUBUFFER_COPY_DST | GPUBUFFER_MAP_READ) : null;
 
-    const assignBind = bind(pipelines.assign, [pointsBuf, centroidsBuf, assignBuf, pointDistsBuf, paramsBuf]);
+    const assignBind = bind(pipelines.assign, [
+      pointsBuf, centroidsBuf, assignBuf, pointDistsBuf, paramsBuf, cHalfNormBuf,
+    ]);
+    const finalAssignBind = dotSafe
+      ? bind(pipelines.assign, [pointsBuf, centroidsBuf, assignBuf, pointDistsBuf, finalParamsBuf, cHalfNormBuf])
+      : assignBind;
+    const fusedBind = useFused
+      ? bind(pipelines.fusedStep, [pointsBuf, centroidsBuf, partialSumsBuf, partialCountsBuf, paramsBuf])
+      : null;
+    const centroidNormsBind =
+      !useFused && dotSafe ? bind(pipelines.centroidNorms, [centroidsBuf, cHalfNormBuf, paramsBuf]) : null;
     const reduceBind = bind(pipelines.reduce, [pointsBuf, assignBuf, partialSumsBuf, partialCountsBuf, paramsBuf]);
     const finalizeBind = bind(pipelines.finalize, [
       centroidsBuf, partialSumsBuf, partialCountsBuf, clusterCountsBuf, wgMovedBuf, rawCentroidsBuf, paramsBuf,
@@ -648,18 +849,28 @@ async function runOnGpuWithPointsBuf({
       const encoder = device.createCommandEncoder();
       const pass = encoder.beginComputePass();
       for (let i = 0; i < step; i += 1) {
-        pass.setPipeline(pipelines.assign);
-        pass.setBindGroup(0, assignBind);
-        pass.dispatchWorkgroups(assignGridX, assignGridY, 1);
-        pass.setPipeline(pipelines.reduce);
-        pass.setBindGroup(0, reduceBind);
-        pass.dispatchWorkgroups(slices, dimGridX, 1);
+        if (fusedBind) {
+          pass.setPipeline(pipelines.fusedStep);
+          pass.setBindGroup(0, fusedBind);
+          pass.dispatchWorkgroups(slices, 1, 1);
+        } else {
+          pass.setPipeline(pipelines.assign);
+          pass.setBindGroup(0, assignBind);
+          pass.dispatchWorkgroups(assignGridX, assignGridY, 1);
+          pass.setPipeline(pipelines.reduce);
+          pass.setBindGroup(0, reduceBind);
+          pass.dispatchWorkgroups(slices, dimGridX, 1);
+        }
         pass.setPipeline(pipelines.finalize);
         pass.setBindGroup(0, finalizeBind);
         pass.dispatchWorkgroups(dimGridX, k, 1);
         if (normalizeBind) {
           pass.setPipeline(pipelines.normalize);
           pass.setBindGroup(0, normalizeBind);
+          pass.dispatchWorkgroups(k, 1, 1);
+        } else if (centroidNormsBind) {
+          pass.setPipeline(pipelines.centroidNorms);
+          pass.setBindGroup(0, centroidNormsBind);
           pass.dispatchWorkgroups(k, 1, 1);
         }
       }
@@ -685,12 +896,12 @@ async function runOnGpuWithPointsBuf({
       }
     }
 
-    // Re-assign against the final centroids so idxs, counts, and inertia always match them
-    // even when the loop finishes at maxIter without early convergence.
+    // Re-assign against the final centroids using exact cancellation-free L2 squared distance
+    // so idxs, counts, and inertia always match them even when finishing at maxIter.
     const readEncoder = device.createCommandEncoder();
     const finalPass = readEncoder.beginComputePass();
     finalPass.setPipeline(pipelines.assign);
-    finalPass.setBindGroup(0, assignBind);
+    finalPass.setBindGroup(0, finalAssignBind);
     finalPass.dispatchWorkgroups(assignGridX, assignGridY, 1);
     finalPass.setPipeline(pipelines.sumScalars);
     finalPass.setBindGroup(0, sumInertiaBind);

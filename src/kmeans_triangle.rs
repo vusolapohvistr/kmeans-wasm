@@ -11,11 +11,13 @@ pub use core::{
     HamerlyKmeansResult, hamerly_kmeans, hamerly_kmeans_dispatched,
     hamerly_kmeans_dispatched_weighted, hamerly_kmeans_weighted,
 };
-pub use f32_core::{KmeansF32Result, kmeans_f32_dispatched};
+pub use f32_core::{KmeansF32Result, kmeans_f32_dispatched, kmeans_f32_dispatched_with_init};
 pub use update::Optional;
-#[cfg(test)]
-pub(crate) use util::get_distance_squared;
-pub(crate) use util::{Random, get_centroids_with_random};
+pub(crate) use update::{move_centers, top_two_moves};
+pub(crate) use util::{
+    Random, distances_2x4_f64, distances_4x_f64, get_centroids, get_centroids_with_random,
+    get_distance_squared,
+};
 
 #[cfg(test)]
 mod tests {

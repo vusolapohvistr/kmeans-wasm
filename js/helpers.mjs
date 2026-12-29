@@ -71,6 +71,63 @@ function normalizeOptions(options = {}) {
   };
 }
 
+function countLabels(idxs, k) {
+  const counts = new Float64Array(k);
+  for (let i = 0; i < idxs.length; i += 1) {
+    if (idxs[i] < k) {
+      counts[idxs[i]] += 1;
+    }
+  }
+  return counts;
+}
+
+function makeStreamingModel(wasm, Tensor, k, it, dims, centroidsData, idxs, counts, metric, baseTensor) {
+  const centroids = new Tensor(centroidsData, [centroidsData.length / dims, dims]);
+  return {
+    k,
+    it,
+    centroids,
+    idxs,
+    counts,
+    assign: (x) => x.assign(centroids),
+    inertia: (x = baseTensor) => {
+      if (!x) {
+        throw new RangeError("Error: inertia() requires a Tensor argument after streaming update.");
+      }
+      return (x === baseTensor && metric === "cosine" ? baseTensor.normalize() : x).inertia(
+        centroids,
+        x === baseTensor && metric !== "cosine" ? idxs : undefined,
+      );
+    },
+    update: (batch, updateOpts = {}) => {
+      if (metric !== "euclidean" || centroids.dtype !== "f32") {
+        throw new TypeError("Error: model.update() requires an f32 Euclidean model.");
+      }
+      const bTensor = batch instanceof Tensor ? batch : new Tensor(batch, [batch.length / dims, dims]);
+      if (bTensor.dtype !== "f32" || bTensor.dims !== dims) {
+        throw new RangeError(`Error: batch must be an f32 Tensor with dims=${dims}.`);
+      }
+      const alpha = updateOpts.alpha ?? 0.2;
+      const step = wasm.emeans_step_f32(bTensor.data, centroids.data, counts, dims, alpha);
+      return makeStreamingModel(
+        wasm,
+        Tensor,
+        k,
+        (it ?? 0) + 1,
+        dims,
+        step.centroids,
+        step.idxs,
+        step.counts,
+        metric,
+        bTensor,
+      );
+    },
+    map: () => {
+      throw new TypeError("Error: map() requires a u8 Tensor.");
+    },
+  };
+}
+
 export function makeTensorFactory(wasm) {
   class Tensor {
     constructor(data, shape) {
@@ -162,13 +219,22 @@ export function makeTensorFactory(wasm) {
         if (this.shape.length !== 3) {
           throw new RangeError("Error: dithered map() requires a rank-3 [height, width, channels] Tensor.");
         }
-        mapped = wasm.apply_palette_dithered(
-          this.data,
-          this.shape[1],
-          this.shape[0],
-          pData,
-          this.dims,
-        );
+        mapped =
+          colorSpace === "oklab"
+            ? wasm.apply_palette_dithered_oklab(
+                this.data,
+                this.shape[1],
+                this.shape[0],
+                pData,
+                this.dims,
+              )
+            : wasm.apply_palette_dithered(
+                this.data,
+                this.shape[1],
+                this.shape[0],
+                pData,
+                this.dims,
+              );
       } else if (colorSpace === "oklab") {
         mapped = wasm.apply_palette_oklab(this.data, pData, this.dims);
       } else {
@@ -182,6 +248,227 @@ export function makeTensorFactory(wasm) {
         throw new RangeError("Error: toImageData() requires a rank-3 [height, width, 4] u8 Tensor.");
       }
       return makeImageData(this.data, this.shape[1], this.shape[0]);
+    }
+
+    initCentroids(k, options = {}) {
+      if (this.dtype === "u8") {
+        throw new TypeError("Error: initCentroids() requires an f32 or f64 Tensor.");
+      }
+      const method = options.method ?? "kmeans++";
+      if (method !== "kmeans++") {
+        throw new RangeError('Error: initCentroids method must be "kmeans++".');
+      }
+      const seed = options.seed ?? null;
+      const flat =
+        this.dtype === "f32"
+          ? wasm.kmeans_pp_f32(this.data, this.dims, k, seed)
+          : wasm.kmeans_pp_f64(this.data, this.dims, k, seed);
+      return new Tensor(flat, [flat.length / this.dims, this.dims]);
+    }
+
+    silhouette(idxs, options = {}) {
+      const maxSamples = options.maxSamples ?? 1024;
+      const seed = options.seed ?? null;
+      if (this.dtype === "f32") {
+        return wasm.silhouette_f32(this.data, idxs, this.dims, maxSamples, seed);
+      }
+      if (this.dtype === "f64") {
+        return wasm.silhouette_f64(this.data, idxs, this.dims, maxSamples, seed);
+      }
+      return wasm.silhouette_f32(Float32Array.from(this.data), idxs, this.dims, maxSamples, seed);
+    }
+
+    autoCluster(options = {}) {
+      const kMin = options.kMin ?? 2;
+      const kMax = options.kMax ?? Math.min(8, Math.max(kMin, this.rows));
+      const criterion = options.criterion ?? "silhouette";
+      if (!Number.isInteger(kMin) || !Number.isInteger(kMax) || kMin < 2 || kMax < kMin) {
+        throw new RangeError("Error: kMin must be >= 2 and kMax must be >= kMin.");
+      }
+      if (criterion !== "silhouette" && criterion !== "elbow") {
+        throw new RangeError('Error: criterion must be "silhouette" or "elbow".');
+      }
+      const { maxSamples, ...clusterOpts } = options;
+      const scores = [];
+      const models = [];
+      const refTensor =
+        this.dtype === "u8"
+          ? new Tensor(Float32Array.from(this.data), [...this.shape])
+          : clusterOpts.metric === "cosine"
+            ? this.normalize()
+            : this;
+
+      for (let k = kMin; k <= kMax; k += 1) {
+        const model = this.cluster(k, clusterOpts);
+        const idxs = model.idxs ?? model.assign(this);
+        const score =
+          criterion === "silhouette"
+            ? refTensor.silhouette(idxs, { maxSamples, seed: clusterOpts.seed ?? null })
+            : refTensor.inertia(
+                this.dtype === "u8"
+                  ? Float32Array.from(model.centroids.data)
+                  : model.centroids,
+                idxs,
+              );
+        scores.push({ k, score });
+        models.push(model);
+      }
+
+      let bestIdx = 0;
+      if (criterion === "silhouette") {
+        for (let i = 1; i < scores.length; i += 1) {
+          if (scores[i].score > scores[bestIdx].score) {
+            bestIdx = i;
+          }
+        }
+      } else if (scores.length > 2) {
+        const x0 = scores[0].k;
+        const y0 = scores[0].score;
+        const x1 = scores[scores.length - 1].k;
+        const y1 = scores[scores.length - 1].score;
+        const dx = x1 - x0;
+        const dy = y1 - y0;
+        const norm = Math.hypot(dx, dy) || 1;
+        let maxDist = -1;
+        for (let i = 0; i < scores.length; i += 1) {
+          const dist = Math.abs(dy * scores[i].k - dx * scores[i].score + x1 * y0 - y1 * x0) / norm;
+          if (dist > maxDist) {
+            maxDist = dist;
+            bestIdx = i;
+          }
+        }
+      }
+
+      return { bestK: scores[bestIdx].k, model: models[bestIdx], scores };
+    }
+
+    operator(options = {}) {
+      if (this.dtype === "u8") {
+        throw new TypeError("Error: operator() requires an f32 or f64 Tensor.");
+      }
+      const data64 = this.dtype === "f64" ? this.data : Float64Array.from(this.data);
+      const dims = this.dims;
+      const baseTensor = this;
+      const inner = new wasm.HamerlyOperator(data64, dims, options.rank ?? null);
+      let disposed = false;
+      const ensureAlive = () => {
+        if (disposed) {
+          throw new Error("Error: HamerlyOperator has been disposed.");
+        }
+      };
+      const op = {
+        get rows() {
+          return inner.rows;
+        },
+        get dims() {
+          return inner.dims;
+        },
+        get rank() {
+          return inner.rank;
+        },
+        apply(k, applyOpts = {}) {
+          ensureAlive();
+          const initMode = applyOpts.init ?? "forgy";
+          if (initMode !== "forgy" && initMode !== "kmeans++") {
+            throw new RangeError('Error: init must be "forgy" or "kmeans++".');
+          }
+          let init = null;
+          if (applyOpts.initialCentroids != null) {
+            const rawInit =
+              applyOpts.initialCentroids instanceof Tensor
+                ? applyOpts.initialCentroids.data
+                : applyOpts.initialCentroids;
+            init = rawInit instanceof Float64Array ? rawInit : Float64Array.from(rawInit);
+          } else if (initMode === "kmeans++") {
+            init = wasm.kmeans_pp_f64(data64, dims, k, applyOpts.seed ?? null);
+          }
+          const raw = inner.apply(
+            k,
+            applyOpts.maxIter ?? 30,
+            applyOpts.convergenceThreshold ?? 0,
+            applyOpts.seed ?? null,
+            init,
+          );
+          return makeStreamingModel(
+            wasm,
+            Tensor,
+            raw.k,
+            raw.it,
+            dims,
+            raw.centroids,
+            raw.idxs,
+            countLabels(raw.idxs, raw.k),
+            "euclidean",
+            baseTensor.dtype === "f64" ? baseTensor : new Tensor(data64, [...baseTensor.shape]),
+          );
+        },
+        assign(centroids) {
+          ensureAlive();
+          const cData = centroids instanceof Tensor ? centroids.data : centroids;
+          return inner.assign(cData instanceof Float64Array ? cData : Float64Array.from(cData));
+        },
+        inertia(centroids) {
+          ensureAlive();
+          const cData = centroids instanceof Tensor ? centroids.data : centroids;
+          return inner.inertia(cData instanceof Float64Array ? cData : Float64Array.from(cData));
+        },
+        autoCluster(autoOpts = {}) {
+          ensureAlive();
+          const kMin = autoOpts.kMin ?? 2;
+          const kMax = autoOpts.kMax ?? Math.min(8, Math.max(kMin, inner.rows));
+          const criterion = autoOpts.criterion ?? "silhouette";
+          if (!Number.isInteger(kMin) || !Number.isInteger(kMax) || kMin < 2 || kMax < kMin) {
+            throw new RangeError("Error: kMin must be >= 2 and kMax must be >= kMin.");
+          }
+          if (criterion !== "silhouette" && criterion !== "elbow") {
+            throw new RangeError('Error: criterion must be "silhouette" or "elbow".');
+          }
+          const { maxSamples, ...applyOpts } = autoOpts;
+          const scores = [];
+          const models = [];
+          for (let k = kMin; k <= kMax; k += 1) {
+            const model = op.apply(k, applyOpts);
+            const score =
+              criterion === "silhouette"
+                ? wasm.silhouette_f64(data64, model.idxs, dims, maxSamples ?? 1024, applyOpts.seed ?? null)
+                : inner.inertia(model.centroids.data);
+            scores.push({ k, score });
+            models.push(model);
+          }
+          let bestIdx = 0;
+          if (criterion === "silhouette") {
+            for (let i = 1; i < scores.length; i += 1) {
+              if (scores[i].score > scores[bestIdx].score) {
+                bestIdx = i;
+              }
+            }
+          } else if (scores.length > 2) {
+            const x0 = scores[0].k;
+            const y0 = scores[0].score;
+            const x1 = scores[scores.length - 1].k;
+            const y1 = scores[scores.length - 1].score;
+            const dx = x1 - x0;
+            const dy = y1 - y0;
+            const norm = Math.hypot(dx, dy) || 1;
+            let maxDist = -1;
+            for (let i = 0; i < scores.length; i += 1) {
+              const dist = Math.abs(dy * scores[i].k - dx * scores[i].score + x1 * y0 - y1 * x0) / norm;
+              if (dist > maxDist) {
+                maxDist = dist;
+                bestIdx = i;
+              }
+            }
+          }
+          return { bestK: scores[bestIdx].k, model: models[bestIdx], scores };
+        },
+        dispose() {
+          if (!disposed) {
+            disposed = true;
+            inner.free();
+          }
+        },
+      };
+      return op;
     }
 
     cluster(k, options = {}) {
@@ -224,8 +511,48 @@ export function makeTensorFactory(wasm) {
         };
       }
 
+      if (options.optimal) {
+        if (this.dtype === "u8") {
+          throw new TypeError("Error: optimal 1D clustering requires an f32 or f64 Tensor.");
+        }
+        if (this.dims !== 1) {
+          throw new RangeError("Error: optimal clustering currently supports 1D Tensors (dims = 1).");
+        }
+        const data64 = this.dtype === "f64" ? this.data : Float64Array.from(this.data);
+        const rawOpt = wasm.kmeans_1d_optimal(data64, k);
+        const centroidsData =
+          this.dtype === "f32" ? Float32Array.from(rawOpt.centroids) : rawOpt.centroids;
+        return makeStreamingModel(
+          wasm,
+          Tensor,
+          rawOpt.k,
+          rawOpt.it,
+          1,
+          centroidsData,
+          rawOpt.idxs,
+          countLabels(rawOpt.idxs, rawOpt.k),
+          "euclidean",
+          this,
+        );
+      }
+
       if (opts.metric === "cosine" && this.dtype !== "f32") {
         throw new TypeError("Error: cosine metric requires an f32 Tensor.");
+      }
+
+      const initMode = options.init ?? "forgy";
+      if (initMode !== "forgy" && initMode !== "kmeans++") {
+        throw new RangeError('Error: init must be "forgy" or "kmeans++".');
+      }
+      let initialCentroids = null;
+      if (options.initialCentroids != null) {
+        initialCentroids =
+          options.initialCentroids instanceof Tensor
+            ? options.initialCentroids.data
+            : options.initialCentroids;
+      } else if (initMode === "kmeans++" && opts.solver === "kmeans") {
+        const source = opts.metric === "cosine" ? this.normalize() : this;
+        initialCentroids = source.initCentroids(k, { seed: opts.seed }).data;
       }
 
       let raw;
@@ -240,6 +567,7 @@ export function makeTensorFactory(wasm) {
                 options.maxIter ?? 30,
                 options.convergenceThreshold ?? 0,
                 opts.seed,
+                initialCentroids,
               );
       } else if (this.dtype === "f32") {
         raw =
@@ -252,6 +580,7 @@ export function makeTensorFactory(wasm) {
                 options.maxIter ?? 30,
                 options.convergenceThreshold ?? 0,
                 opts.seed,
+                initialCentroids,
               );
       } else {
         raw =
@@ -264,26 +593,23 @@ export function makeTensorFactory(wasm) {
                 options.maxIter ?? 30,
                 options.convergenceThreshold ?? 0,
                 opts.seed,
+                initialCentroids,
               );
       }
 
-      const centroids = new Tensor(raw.centroids, [raw.centroids.length / this.dims, this.dims]);
-      const idxs = raw.idxs;
-      return {
-        k: raw.k,
-        it: raw.it,
-        centroids,
-        idxs,
-        assign: (x) => x.assign(centroids),
-        inertia: (x = this) =>
-          (x === this && opts.metric === "cosine" ? this.normalize() : x).inertia(
-            centroids,
-            x === this && opts.metric !== "cosine" ? idxs : undefined,
-          ),
-        map: () => {
-          throw new TypeError("Error: map() requires a u8 Tensor.");
-        },
-      };
+      const counts = countLabels(raw.idxs, raw.k);
+      return makeStreamingModel(
+        wasm,
+        Tensor,
+        raw.k,
+        raw.it,
+        this.dims,
+        raw.centroids,
+        raw.idxs,
+        counts,
+        opts.metric,
+        this,
+      );
     }
   }
 
