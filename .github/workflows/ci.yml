@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -26,20 +27,22 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24.15.0
           package-manager-cache: false
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-12-10
         with:
           toolchain: 1.98.1
           components: clippy, rustfmt
           targets: wasm32-unknown-unknown
 
       - name: Cache Cargo and build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: quality
 
       - name: Install npm
         run: npm install --global npm@12.1.0
@@ -47,12 +50,15 @@ jobs:
       - name: Install JavaScript tooling
         run: npm ci
 
+      - name: Audit JavaScript tooling
+        run: npm run audit
+
       - name: Cache wasm-pack
         id: cache-wasm-pack
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cargo/bin/wasm-pack
-          key: ${{ runner.os }}-wasm-pack-0.15.0
+          key: ${{ runner.os }}-${{ runner.arch }}-wasm-pack-0.15.0
 
       - name: Install wasm-pack
         if: steps.cache-wasm-pack.outputs.cache-hit != 'true'
@@ -63,9 +69,6 @@ jobs:
 
       - name: Test native build
         run: npm test
-
-      - name: Check wasm test build
-        run: cargo check --locked --target wasm32-unknown-unknown --tests
 
       - name: Clippy wasm32 and counters targets
         run: |
@@ -100,17 +103,63 @@ jobs:
       - name: Check the playground page
         run: npm run test:page
 
+  benchmarks:
+    name: JavaScript benchmarks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.15.0
+          package-manager-cache: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # 2026-12-10
+        with:
+          toolchain: 1.98.1
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: benchmarks
+
+      - name: Install npm
+        run: npm install --global npm@12.1.0
+
+      - name: Cache wasm-pack
+        id: cache-wasm-pack
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/wasm-pack
+          key: ${{ runner.os }}-${{ runner.arch }}-wasm-pack-0.15.0
+
+      - name: Install wasm-pack
+        if: steps.cache-wasm-pack.outputs.cache-hit != 'true'
+        run: cargo install wasm-pack --version 0.15.0 --locked
+
+      - name: Build benchmark harness and Node WASM package
+        run: npm --prefix js_bench run build
+
       - name: Run JavaScript RGB benchmark harness
-        run: npm run bench:rgb
+        working-directory: js_bench
+        run: node build/rgb.js
 
       - name: Run JavaScript vector-space benchmark harness
-        run: npm run bench:kmeans
+        working-directory: js_bench
+        run: node build/vector.js
 
       - name: Run the real-image benchmark harness
-        run: npm run bench:images
+        working-directory: js_bench
+        run: node build/images.js
 
       - name: Run the e-means benchmark harness
-        run: npm run bench:emeans
-
-      - name: Audit JavaScript tooling
-        run: npm audit --audit-level=high
+        working-directory: js_bench
+        run: node build/emeans.js
